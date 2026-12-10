@@ -41,12 +41,11 @@ encodings. Pre-shared contexts are test fixtures. Follow-up work is in the
   tests and aiocoap interoperability. The
   M0 EDHOC fixture exercises initiator startup; larger targets run both roles.
   Functional checks don't establish constant-time execution on every target.
-- **AES version:** lockfiles hold `aes` 0.9.3. Version 0.9.4 stores a smaller key schedule
+- **AES version:** the manifest requires `aes` =0.9.3. Version 0.9.4 stores a smaller key schedule
   but rebuilds the native-width one on the stack per call. The software provider keeps
   no cipher between operations, so that gains nothing and costs about 3 KiB of flash on
-  Cortex-M4 and 504 bytes of OSCORE stack on M4 and M33. The manifest doesn't exclude
-  newer releases, so a fresh application lockfile selects 0.9.4 unless it runs
-  `cargo update -p aes --precise 0.9.3`.
+  Cortex-M4 and 504 bytes of OSCORE stack on M4 and M33. The exact requirement also
+  holds application lockfiles at 0.9.3.
 - **Logging:** features are mutually exclusive, and dependency logging stays disabled.
 - **Git network adapters:** xarxa-backed Embassy remains pinned to a Git revision that
   uses released xarxa 0.15, until Embassy publishes it. The existing patch makes the
