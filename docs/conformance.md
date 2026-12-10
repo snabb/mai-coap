@@ -29,7 +29,7 @@ encodings. Pre-shared contexts are test fixtures. Follow-up work is in the
   adapter is future work. An embedded-nal-async adapter is out of scope: its async-only
   send API does not expose the nonblocking acceptance contract the independently driven
   receive and send handles require.
-- **Lakers:** pinned to `de1bf6bdb562eda7e29db47ec8540e759e68375d` until a published
+- **Lakers:** pinned to `cac9ef76424208d35aa423b30c5c7f219ba80314` until a published
   release provides the required public API. Validate dependency changes with regression
   tests, independent interoperability and the embedded target matrix.
 - **Crypto versions:** software-provider lockfiles include `crypto-bigint` 0.7.11,
@@ -48,10 +48,10 @@ encodings. Pre-shared contexts are test fixtures. Follow-up work is in the
   newer releases, so a fresh application lockfile selects 0.9.4 unless it runs
   `cargo update -p aes --precise 0.9.3`.
 - **Logging:** features are mutually exclusive, and dependency logging stays disabled.
-- **Git network adapters:** xarxa and xarxa-backed Embassy remain pinned to the
-  compatible revisions in the manifests until a published pair provides their shared
-  owned-packet and interface-binding APIs. The existing patch makes the Git Embassy
-  adapter share the released `embassy-time` dependency with the registry Embassy adapter.
+- **Git network adapters:** xarxa-backed Embassy remains pinned to a Git revision that
+  uses released xarxa 0.15, until Embassy publishes it. The existing patch makes the
+  Git Embassy adapter share the released `embassy-time` and `embassy-time-driver` with
+  the registry Embassy adapter.
 
 ## Public API boundary
 
@@ -717,8 +717,8 @@ Where requirement wording needed an RFC-based interpretation.
   Lakers independently rejects malformed message_3 and message_4 since [issue
   454](https://github.com/lake-rs/lakers/issues/454)
   (`edh_12_lakers_rejects_malformed_message_3_without_outer_guard`). Credential
-  registration bounds COSE labels before Lakers parses application CCS, avoiding the
-  extended integer decoder affected by issues
+  registration accepts only COSE labels in the immediate integer form before Lakers
+  parses application CCS; Lakers' extended integer decoder is fixed since issues
   [443](https://github.com/lake-rs/lakers/issues/443),
   [444](https://github.com/lake-rs/lakers/issues/444) and
   [451](https://github.com/lake-rs/lakers/issues/451). Credential bytes are never

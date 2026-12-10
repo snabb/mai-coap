@@ -173,7 +173,7 @@ def stack_section(report, previous):
                         )
                     ],
                 ),
-                "These components are already included in fixture static RAM. The shared pool also holds retained protocol packets; its 16 buffers are not additional endpoint wire buffers. Native xarxa is exercised on a simulated raw-IP link; board drivers and Embassy runner storage are excluded.",
+                "These components are already included in fixture static RAM. The two peers' pools, eight buffers each, also hold retained protocol packets; their 16 buffers are not additional endpoint wire buffers. Native xarxa is exercised on a simulated raw-IP link; board drivers and Embassy runner storage are excluded.",
             ]
         )
         limits = report.get("resource_budgets") or {}

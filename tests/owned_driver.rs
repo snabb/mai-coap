@@ -20,9 +20,14 @@ use mai_coap::{
     },
 };
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
-use xarxa::{Pool, StaticPool, driver::PacketBuf};
+use xarxa::Buf;
+
+#[path = "support/network.rs"]
+mod network;
+use network::Network;
 
 const D: usize = 128;
+const BUFFER: usize = D + network::HEADROOM;
 type Driver<'a, S> =
     Endpoint<'a, Unsecured<rand::rngs::ThreadRng>, D, 1, 8, 0, 2, 4, 1, 0, 0, 4, S>;
 
@@ -38,7 +43,7 @@ struct State {
     send_metadata: Vec<(SocketAddr, Option<IpAddr>, Option<u32>)>,
     allocations: Vec<usize>,
     allocation_attempts: Vec<u64>,
-    copy_pool: Option<&'static dyn Pool>,
+    copy_pool: Option<&'static Network>,
     copy_attempts: usize,
     sleep_deadlines: Vec<Instant>,
     blocked: bool,
@@ -138,13 +143,13 @@ impl mai_coap::transport::DatagramSender for &Socket {
         })()
     }
 }
-impl OwnedDatagramSender<PacketBuf> for &Socket {
+impl OwnedDatagramSender<Buf> for &Socket {
     fn poll_send_owned(
         &mut self,
         remote: SocketAddr,
         source: Option<IpAddr>,
         interface: Option<u32>,
-        packet: &mut Option<PacketBuf>,
+        packet: &mut Option<Buf>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<mai_coap::transport::SendOutcome, Failure>> {
         let mut state = self.0.borrow_mut();
@@ -269,15 +274,15 @@ fn request(ty: MessageType, mid: u16) -> (Vec<u8>, Metadata) {
         .with_interface(Some(7)),
     )
 }
-fn storage<const N: usize>(
-    pool: &'static StaticPool<D, N>,
+fn storage(
+    network: &'static Network,
     state: &Rc<RefCell<State>>,
-) -> XarxaStorage<impl FnMut() -> Option<PacketBuf>, 4> {
+) -> XarxaStorage<impl FnMut() -> Option<Buf>, 4> {
     let state = state.clone();
     XarxaStorage::new(move || {
         let now = state.borrow().now;
         state.borrow_mut().allocation_attempts.push(now);
-        let packet = pool.alloc()?;
+        let packet = network.alloc()?;
         state
             .borrow_mut()
             .allocations
@@ -292,7 +297,7 @@ fn reply(_: Request<'_>, response: &mut ResponseWriter<'_, D>) -> Result<Disposi
 
 #[test]
 fn slow_handler_starts_new_reply_budget_after_processing_without_refreshing_old_packets() {
-    static POOL: StaticPool<D, 8> = StaticPool::new();
+    let network = Network::new::<BUFFER, 9>();
     for owned in [false, true] {
         for ty in [MessageType::Confirmable, MessageType::NonConfirmable] {
             for old_packet in [false, true] {
@@ -306,7 +311,7 @@ fn slow_handler_starts_new_reply_budget_after_processing_without_refreshing_old_
                     let mut endpoint = Driver::with_storage(
                         &shared,
                         Unsecured(rand::rng()),
-                        storage(&POOL, &state),
+                        storage(network, &state),
                     )
                     .unwrap();
                     if old_packet {
@@ -369,7 +374,7 @@ fn slow_handler_starts_new_reply_budget_after_processing_without_refreshing_old_
 
 #[test]
 fn older_reply_keeps_only_its_remaining_budget_after_another_handler_runs() {
-    static POOL: StaticPool<D, 4> = StaticPool::new();
+    let network = Network::new::<BUFFER, 5>();
     let shared = Shared::<D, 1>::new();
     let state = Rc::new(RefCell::new(State {
         now: 2000,
@@ -377,7 +382,7 @@ fn older_reply_keeps_only_its_remaining_budget_after_another_handler_runs() {
         ..Default::default()
     }));
     let mut endpoint =
-        Driver::with_storage(&shared, Unsecured(rand::rng()), storage(&POOL, &state)).unwrap();
+        Driver::with_storage(&shared, Unsecured(rand::rng()), storage(network, &state)).unwrap();
     let (bytes, metadata) = request(MessageType::Confirmable, 1);
     endpoint
         .receive(&bytes, metadata, Instant(2000), &mut reply, &AllowAll)
@@ -425,7 +430,7 @@ fn older_reply_keeps_only_its_remaining_budget_after_another_handler_runs() {
 
 #[test]
 fn resuming_driver_does_not_restart_an_existing_send_budget() {
-    static POOL: StaticPool<D, 4> = StaticPool::new();
+    let network = Network::new::<BUFFER, 5>();
     let shared = Shared::<D, 1>::new();
     let state = Rc::new(RefCell::new(State {
         now: 900,
@@ -433,7 +438,7 @@ fn resuming_driver_does_not_restart_an_existing_send_budget() {
         ..Default::default()
     }));
     let mut endpoint =
-        Driver::with_storage(&shared, Unsecured(rand::rng()), storage(&POOL, &state)).unwrap();
+        Driver::with_storage(&shared, Unsecured(rand::rng()), storage(network, &state)).unwrap();
     let (bytes, metadata) = request(MessageType::NonConfirmable, 1);
     endpoint
         .receive(&bytes, metadata, Instant(0), &mut reply, &AllowAll)
@@ -467,7 +472,7 @@ fn resuming_driver_does_not_restart_an_existing_send_budget() {
 
 #[test]
 fn sole_owner_transfers_original_serialization_buffer_through_wrapper() {
-    static POOL: StaticPool<D, 4> = StaticPool::new();
+    let network = Network::new::<BUFFER, 5>();
     let shared = Shared::<D, 1>::new();
     let state = Rc::new(RefCell::new(State::default()));
     state
@@ -475,7 +480,7 @@ fn sole_owner_transfers_original_serialization_buffer_through_wrapper() {
         .incoming
         .push_back(request(MessageType::NonConfirmable, 1));
     let mut endpoint =
-        Driver::with_storage(&shared, Unsecured(rand::rng()), storage(&POOL, &state)).unwrap();
+        Driver::with_storage(&shared, Unsecured(rand::rng()), storage(network, &state)).unwrap();
     let mut socket = Wrapped(Socket(state.clone()));
     let clock = Timer(state.clone());
     assert!(
@@ -495,7 +500,7 @@ fn sole_owner_transfers_original_serialization_buffer_through_wrapper() {
 
 #[test]
 fn cached_confirmable_reply_uses_borrowed_bytes_and_dispatches_once() {
-    static POOL: StaticPool<D, 4> = StaticPool::new();
+    let network = Network::new::<BUFFER, 5>();
     let shared = Shared::<D, 1>::new();
     let state = Rc::new(RefCell::new(State::default()));
     state.borrow_mut().incoming.extend([
@@ -503,7 +508,7 @@ fn cached_confirmable_reply_uses_borrowed_bytes_and_dispatches_once() {
         request(MessageType::Confirmable, 1),
     ]);
     let mut endpoint =
-        Driver::with_storage(&shared, Unsecured(rand::rng()), storage(&POOL, &state)).unwrap();
+        Driver::with_storage(&shared, Unsecured(rand::rng()), storage(network, &state)).unwrap();
     let mut socket = Socket(state.clone());
     let clock = Timer(state.clone());
     let mut calls = 0;
@@ -531,13 +536,13 @@ fn cached_confirmable_reply_uses_borrowed_bytes_and_dispatches_once() {
 fn two_packet_server_retains_cached_reply_during_copy_pool_shortage() {
     use mai_coap::codec::MessageView;
 
-    static POOL: StaticPool<D, 2> = StaticPool::new();
+    let network = Network::new::<BUFFER, 3>();
     let shared = ServerShared::<D>::new();
     let state = Rc::new(RefCell::new(State {
-        copy_pool: Some(&POOL),
+        copy_pool: Some(network),
         ..Default::default()
     }));
-    let storage = XarxaStorage::<_, 2>::new(|| POOL.alloc());
+    let storage = XarxaStorage::<_, 2>::new(|| network.alloc());
     let mut endpoint =
         ServerEndpoint::<_, D, _>::with_storage(&shared, Unsecured(rand::rng()), storage).unwrap();
     let mut calls = 0;
@@ -563,7 +568,7 @@ fn two_packet_server_retains_cached_reply_during_copy_pool_shortage() {
     assert_eq!(state.borrow().sent.len(), 1);
     assert_eq!(state.borrow().sent[0].1, None);
     assert_eq!(state.borrow().copy_attempts, 2);
-    assert!(POOL.alloc().is_none());
+    assert!(network.alloc().is_none());
     assert!(endpoint.front_outgoing().is_some());
     assert_eq!(endpoint.counters().send_failures, 0);
     assert_eq!(endpoint.counters().dropped_messages, 0);
@@ -625,14 +630,14 @@ fn two_packet_server_retains_cached_reply_during_copy_pool_shortage() {
 
 #[test]
 fn cancelled_and_failed_owned_sends_leave_exact_queue_bytes_for_restart() {
-    static POOL: StaticPool<D, 4> = StaticPool::new();
+    let network = Network::new::<BUFFER, 5>();
     let shared = Shared::<D, 1>::new();
     let state = Rc::new(RefCell::new(State {
         blocked: true,
         ..Default::default()
     }));
     let mut endpoint =
-        Driver::with_storage(&shared, Unsecured(rand::rng()), storage(&POOL, &state)).unwrap();
+        Driver::with_storage(&shared, Unsecured(rand::rng()), storage(network, &state)).unwrap();
     let (wire, meta) = request(MessageType::NonConfirmable, 1);
     endpoint
         .receive(&wire, meta, Instant(0), &mut reply, &AllowAll)
@@ -681,7 +686,7 @@ fn cancelled_and_failed_owned_sends_leave_exact_queue_bytes_for_restart() {
 
 #[test]
 fn recoverable_owned_error_discards_one_packet_and_continues() {
-    static POOL: StaticPool<D, 4> = StaticPool::new();
+    let network = Network::new::<BUFFER, 5>();
     let shared = Shared::<D, 1>::new();
     let state = Rc::new(RefCell::new(State {
         error: Some(Failure::Datagram),
@@ -692,7 +697,7 @@ fn recoverable_owned_error_discards_one_packet_and_continues() {
         request(MessageType::NonConfirmable, 2),
     ]);
     let mut endpoint =
-        Driver::with_storage(&shared, Unsecured(rand::rng()), storage(&POOL, &state)).unwrap();
+        Driver::with_storage(&shared, Unsecured(rand::rng()), storage(network, &state)).unwrap();
     let mut socket = Socket(state.clone());
     let clock = Timer(state.clone());
     assert!(
@@ -711,11 +716,11 @@ fn recoverable_owned_error_discards_one_packet_and_continues() {
 
 #[test]
 fn network_exhaustion_reclaims_cache_even_with_free_logical_slots() {
-    static POOL: StaticPool<D, 1> = StaticPool::new();
+    let network = Network::new::<BUFFER, 2>();
     let shared = Shared::<D, 1>::new();
     let state = Rc::new(RefCell::new(State::default()));
     let mut endpoint =
-        Driver::with_storage(&shared, Unsecured(rand::rng()), storage(&POOL, &state)).unwrap();
+        Driver::with_storage(&shared, Unsecured(rand::rng()), storage(network, &state)).unwrap();
     for mid in 1..=2 {
         let (wire, meta) = request(MessageType::Confirmable, mid);
         endpoint
@@ -744,11 +749,12 @@ fn network_exhaustion_reclaims_cache_even_with_free_logical_slots() {
 #[test]
 fn only_confirmable_client_wire_is_kept_for_retransmission() {
     for confirmable in [false, true] {
-        static POOL: StaticPool<D, 8> = StaticPool::new();
+        let network = Network::new::<BUFFER, 9>();
         let shared = Shared::<D, 1>::new();
         let state = Rc::new(RefCell::new(State::default()));
         let mut endpoint =
-            Driver::with_storage(&shared, Unsecured(rand::rng()), storage(&POOL, &state)).unwrap();
+            Driver::with_storage(&shared, Unsecured(rand::rng()), storage(network, &state))
+                .unwrap();
         let operation = shared
             .handle()
             .client("192.0.2.1:5683".parse::<SocketAddr>().unwrap())
@@ -791,12 +797,12 @@ fn only_confirmable_client_wire_is_kept_for_retransmission() {
 
 #[test]
 fn waiting_request_survives_backing_exhaustion_with_free_logical_slots() {
-    static POOL: StaticPool<D, 1> = StaticPool::new();
-    let held = POOL.alloc().unwrap();
+    let network = Network::new::<BUFFER, 2>();
+    let held = network.alloc().unwrap();
     let shared = Shared::<D, 1>::new();
     let state = Rc::new(RefCell::new(State::default()));
     let mut endpoint =
-        Driver::with_storage(&shared, Unsecured(rand::rng()), storage(&POOL, &state)).unwrap();
+        Driver::with_storage(&shared, Unsecured(rand::rng()), storage(network, &state)).unwrap();
     let operation = shared
         .handle()
         .client("192.0.2.1:5683".parse::<SocketAddr>().unwrap())
@@ -819,12 +825,12 @@ fn waiting_request_survives_backing_exhaustion_with_free_logical_slots() {
 #[cfg(feature = "observe")]
 #[test]
 fn observation_admission_releases_partial_reservations_before_waiting() {
-    static POOL: StaticPool<D, 2> = StaticPool::new();
-    let held = POOL.alloc().unwrap();
+    let network = Network::new::<BUFFER, 3>();
+    let held = network.alloc().unwrap();
     let shared = Shared::<D, 1>::new();
     let state = Rc::new(RefCell::new(State::default()));
     let mut endpoint =
-        Driver::with_storage(&shared, Unsecured(rand::rng()), storage(&POOL, &state)).unwrap();
+        Driver::with_storage(&shared, Unsecured(rand::rng()), storage(network, &state)).unwrap();
     let mut observation = shared
         .handle()
         .client("192.0.2.1:5683".parse::<SocketAddr>().unwrap())
@@ -834,7 +840,7 @@ fn observation_admission_releases_partial_reservations_before_waiting() {
     assert!(poll(core::pin::pin!(observation.next())).is_pending());
     assert!(endpoint.front_outgoing().is_none());
     // The successful first reservation must not leak when the second fails.
-    assert!(POOL.alloc().is_some());
+    assert!(network.alloc().is_some());
     drop(held);
     endpoint.poll(Instant(1)).unwrap();
     assert!(endpoint.front_outgoing().is_some());
@@ -846,11 +852,12 @@ fn observation_admission_releases_partial_reservations_before_waiting() {
 fn live_observation_refresh_and_cancellation_wait_for_backing_storage() {
     use mai_coap::codec::{MessageView, OptionNumber};
     for cancel in [false, true] {
-        static POOL: StaticPool<D, 3> = StaticPool::new();
+        let network = Network::new::<BUFFER, 4>();
         let shared = Shared::<D, 1>::new();
         let state = Rc::new(RefCell::new(State::default()));
         let mut endpoint =
-            Driver::with_storage(&shared, Unsecured(rand::rng()), storage(&POOL, &state)).unwrap();
+            Driver::with_storage(&shared, Unsecured(rand::rng()), storage(network, &state))
+                .unwrap();
         let mut observation = Some(
             shared
                 .handle()
@@ -891,8 +898,8 @@ fn live_observation_refresh_and_cancellation_wait_for_backing_storage() {
         if cancel {
             drop(observation.take());
         }
-        let held = [POOL.alloc().unwrap(), POOL.alloc().unwrap()];
-        assert!(POOL.alloc().is_none());
+        let held = [network.alloc().unwrap(), network.alloc().unwrap()];
+        assert!(network.alloc().is_none());
         endpoint.poll(Instant(3000)).unwrap();
         assert!(endpoint.front_outgoing().is_none());
         assert_eq!(endpoint.deadline(Instant(3000)), Instant(3001));
@@ -933,21 +940,21 @@ fn persistent_allocator_failure_preserves_other_cached_replies() {
     use core::cell::Cell;
     use mai_coap::Error;
     for undersized in [false, true] {
-        static POOL: StaticPool<D, 4> = StaticPool::new();
-        static SMALL: StaticPool<D, 1> = StaticPool::new();
+        let network = Network::new::<BUFFER, 5>();
         let failing = Cell::new(false);
         let shared = Shared::<D, 1>::new();
         let storage = XarxaStorage::<_, 4>::new(|| {
             if failing.get() {
                 if undersized {
-                    let mut packet = SMALL.alloc()?;
-                    packet.reserve(1);
+                    let mut packet = network.alloc()?;
+                    let capacity = packet.capacity();
+                    packet.reserve(capacity - (D - 1));
                     Some(packet)
                 } else {
                     None
                 }
             } else {
-                POOL.alloc()
+                network.alloc()
             }
         });
         let mut endpoint = Driver::with_storage(&shared, Unsecured(rand::rng()), storage).unwrap();
@@ -1053,13 +1060,13 @@ fn persistent_allocator_failure_preserves_other_cached_replies() {
 #[test]
 fn deferred_response_waits_for_network_pool_without_consuming_the_ticket() {
     for expire in [false, true] {
-        static POOL: StaticPool<D, 1> = StaticPool::new();
+        let network = Network::new::<BUFFER, 2>();
         let shared = Shared::<D, 1>::new();
         type DeferredDriver<'a, S> =
             Endpoint<'a, Unsecured<rand::rngs::ThreadRng>, D, 1, 8, 0, 2, 4, 1, 1, 0, 4, S>;
         let state = Rc::new(RefCell::new(State::default()));
         let mut endpoint =
-            DeferredDriver::with_storage(&shared, Unsecured(rand::rng()), storage(&POOL, &state))
+            DeferredDriver::with_storage(&shared, Unsecured(rand::rng()), storage(network, &state))
                 .unwrap();
         let ticket = core::cell::Cell::new(None);
         let (bytes, meta) = request(MessageType::Confirmable, 1);
@@ -1080,7 +1087,7 @@ fn deferred_response_waits_for_network_pool_without_consuming_the_ticket() {
                 .front_outgoing()
                 .map_or(mai_coap::time::Instant(0), |p| p.enqueued),
         );
-        let held = POOL.alloc().unwrap();
+        let held = network.alloc().unwrap();
         let operation = shared
             .handle()
             .respond(ticket.get().unwrap(), &Response::new(Code::CONTENT))
@@ -1114,7 +1121,7 @@ fn changed_server_notification_retries_without_an_unrelated_wakeup() {
         observe::Settings,
         server::Router,
     };
-    static POOL: StaticPool<D, 1> = StaticPool::new();
+    let network = Network::new::<BUFFER, 2>();
     type NotificationDriver<'a, S> =
         Endpoint<'a, Unsecured<rand::rngs::ThreadRng>, D, 1, 8, 1, 2, 4, 1, 0, 0, 4, S>;
     let shared = Shared::<D, 1>::new();
@@ -1131,7 +1138,7 @@ fn changed_server_notification_retries_without_an_unrelated_wakeup() {
         .observable("/", Settings::new(7).with_confirmable_ms(86_400_000))
         .unwrap();
     let mut endpoint =
-        NotificationDriver::with_storage(&shared, Unsecured(rand::rng()), storage(&POOL, &state))
+        NotificationDriver::with_storage(&shared, Unsecured(rand::rng()), storage(network, &state))
             .unwrap();
     let mut bytes = [0; D];
     let mut b =
@@ -1156,7 +1163,7 @@ fn changed_server_notification_retries_without_an_unrelated_wakeup() {
         .is_pending()
     );
     assert_eq!(calls.get(), 1);
-    let held = POOL.alloc().unwrap();
+    let held = network.alloc().unwrap();
     shared.handle().notify(resource).unwrap();
     assert!(
         poll(core::pin::pin!(endpoint.run_owned(
@@ -1206,16 +1213,16 @@ fn pool_shortage_backoff_caps_and_resets_after_complete_admission() {
     type RetryDriver<'a, S> =
         Endpoint<'a, Unsecured<rand::rngs::ThreadRng>, D, 2, 8, 0, 2, 4, 2, 0, 0, 4, S>;
     for retained in [false, true] {
-        static POOL: StaticPool<D, 2> = StaticPool::new();
+        let network = Network::new::<BUFFER, 3>();
         let held: Vec<_> = (0..if retained { 1 } else { 2 })
-            .map(|_| POOL.alloc().unwrap())
+            .map(|_| network.alloc().unwrap())
             .collect();
         let shared = Shared::<D, 2>::new();
         let now = Cell::new(0);
         let attempts = RefCell::new(Vec::new());
         let storage = XarxaStorage::<_, 4>::new(|| {
             attempts.borrow_mut().push(now.get());
-            POOL.alloc()
+            network.alloc()
         });
         let mut endpoint =
             RetryDriver::with_storage(&shared, Unsecured(rand::rng()), storage).unwrap();
@@ -1258,7 +1265,7 @@ fn pool_shortage_backoff_caps_and_resets_after_complete_admission() {
         let extra = if retained {
             None
         } else {
-            Some(POOL.alloc().unwrap())
+            Some(network.alloc().unwrap())
         };
         now.set(10048);
         endpoint.poll(Instant(10048)).unwrap();
@@ -1270,12 +1277,12 @@ fn pool_shortage_backoff_caps_and_resets_after_complete_admission() {
 
 #[test]
 fn cancelling_a_waiting_command_clears_its_due_storage_wakeup() {
-    static POOL: StaticPool<D, 1> = StaticPool::new();
-    let held = POOL.alloc().unwrap();
+    let network = Network::new::<BUFFER, 2>();
+    let held = network.alloc().unwrap();
     let shared = Shared::<D, 1>::new();
     let state = Rc::new(RefCell::new(State::default()));
     let mut endpoint =
-        Driver::with_storage(&shared, Unsecured(rand::rng()), storage(&POOL, &state)).unwrap();
+        Driver::with_storage(&shared, Unsecured(rand::rng()), storage(network, &state)).unwrap();
     let operation = shared
         .handle()
         .client("192.0.2.1:5683".parse::<SocketAddr>().unwrap())
@@ -1295,7 +1302,7 @@ fn cancelling_a_waiting_command_clears_its_due_storage_wakeup() {
 #[test]
 fn driver_processes_rx_commands_and_cancellation_while_tx_waits() {
     for timed in [false, true] {
-        let pool = Box::leak(Box::new(StaticPool::<D, 8>::new()));
+        let network = Network::new::<BUFFER, 9>();
         let shared = Shared::<D, 1>::new();
         let state = Rc::new(RefCell::new(State {
             blocked: !timed,
@@ -1303,7 +1310,8 @@ fn driver_processes_rx_commands_and_cancellation_while_tx_waits() {
             ..Default::default()
         }));
         let mut endpoint =
-            Driver::with_storage(&shared, Unsecured(rand::rng()), storage(pool, &state)).unwrap();
+            Driver::with_storage(&shared, Unsecured(rand::rng()), storage(network, &state))
+                .unwrap();
         let mut socket = Socket(state.clone());
         let clock = Timer(state.clone());
         let calls = core::cell::Cell::new(0);
@@ -1367,13 +1375,13 @@ fn driver_processes_rx_commands_and_cancellation_while_tx_waits() {
 fn deferred_delivery_waits_for_owned_and_copying_acceptance() {
     use mai_coap::codec::MessageView;
     for ty in [MessageType::Confirmable, MessageType::NonConfirmable] {
-        static POOL: StaticPool<D, 2> = StaticPool::new();
+        let network = Network::new::<BUFFER, 3>();
         let shared = Shared::<D, 1>::new();
         type DeferredDriver<'a, S> =
             Endpoint<'a, Unsecured<rand::rngs::ThreadRng>, D, 1, 8, 0, 2, 4, 1, 1, 0, 4, S>;
         let state = Rc::new(RefCell::new(State::default()));
         let mut endpoint =
-            DeferredDriver::with_storage(&shared, Unsecured(rand::rng()), storage(&POOL, &state))
+            DeferredDriver::with_storage(&shared, Unsecured(rand::rng()), storage(network, &state))
                 .unwrap();
         let ticket = core::cell::Cell::new(None);
         let (bytes, meta) = request(ty, 1);
@@ -1445,7 +1453,7 @@ fn deferred_delivery_waits_for_owned_and_copying_acceptance() {
 
 #[test]
 fn queued_metadata_survives_manual_views_and_both_send_paths_after_backpressure() {
-    static POOL: StaticPool<D, 8> = StaticPool::new();
+    let network = Network::new::<BUFFER, 9>();
     let peers = [
         (
             "192.0.2.1:5683".parse().unwrap(),
@@ -1473,7 +1481,7 @@ fn queued_metadata_survives_manual_views_and_both_send_paths_after_backpressure(
                     let mut endpoint = Driver::with_storage(
                         &shared,
                         Unsecured(rand::rng()),
-                        storage(&POOL, &state),
+                        storage(network, &state),
                     )
                     .unwrap();
                     let (bytes, _) = request(ty, 1);

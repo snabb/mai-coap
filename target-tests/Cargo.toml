@@ -30,7 +30,7 @@ memory-layout = ["client", "test-support", "edhoc", "proxy", "discovery"]
 [dependencies]
 mai-coap = { path = "..", features = ["server"] }
 rand_core = { version = "0.10.1", default-features = false }
-xarxa = { git = "https://github.com/embassy-rs/xarxa", rev = "8f6f33b131deb9ff3290e0e01079537e1ed7b2ad", default-features = false, features = ["udp", "async", "iface-bind", "ipv4", "medium-ip"], optional = true }
+xarxa = { version = "0.15.0", default-features = false, features = ["udp", "async", "iface-bind", "ipv4", "medium-ip"], optional = true }
 heapless = { version = "0.9.3", default-features = false, optional = true }
 semihosting = { version = "0.1.25", features = ["panic-handler", "stdio"] }
 

@@ -14,6 +14,9 @@ use mai_coap::{
 };
 use std::future::{Future, poll_fn};
 use std::rc::Rc;
+#[cfg(feature = "_xarxa")]
+#[path = "support/network.rs"]
+mod network;
 mod support;
 
 fn metadata(remote: SocketAddr, length: usize) -> Metadata {
@@ -1028,7 +1031,7 @@ fn router_driver_accepts_small_and_immediate_server_capacity_profiles() {
 #[test]
 fn backing_shortage_preserves_continuation_state_and_unacknowledged_responses() {
     use mai_coap::XarxaStorage;
-    use xarxa::{Pool, StaticPool};
+    use network::{HEADROOM, Network};
     struct Counting(RetainingProtection, Rc<Cell<usize>>);
     impl Protection for Counting {
         mai_coap::delegate_protection!(0, (); except [handshake_response, recover]);
@@ -1058,11 +1061,11 @@ fn backing_shortage_preserves_continuation_state_and_unacknowledged_responses() 
     type TinyEndpoint<'a, S> = Endpoint<'a, Counting, 128, 1, 4, 0, 1, 2, 1, 0, 0, 4, S>;
     for continuation in [Continuation::Handshake, Continuation::Recovery] {
         for piggybacked in [false, true] {
-            static NETWORK: StaticPool<128, 3> = StaticPool::new();
+            let network = Network::new::<{ 128 + HEADROOM }, 4>();
             let shared = Shared::<128, 1>::new();
             let calls = Rc::new(Cell::new(0));
             let releases = Rc::new(Cell::new(0));
-            let storage = XarxaStorage::<_, 4>::new(|| NETWORK.alloc());
+            let storage = XarxaStorage::<_, 4>::new(|| network.alloc());
             let mut endpoint = TinyEndpoint::with_storage(
                 &shared,
                 Counting(
@@ -1123,7 +1126,7 @@ fn backing_shortage_preserves_continuation_state_and_unacknowledged_responses() 
                 endpoint.poll(Instant(4000)).unwrap();
                 assert_eq!(endpoint.front_outgoing().unwrap().bytes, original_wire);
             }
-            let mut held = Some(core::iter::from_fn(|| NETWORK.alloc()).collect::<Vec<_>>());
+            let mut held = Some(core::iter::from_fn(|| network.alloc()).collect::<Vec<_>>());
             let code = match continuation {
                 Continuation::Handshake => Code::CONTENT,
                 Continuation::Recovery => Code::UNAUTHORIZED,
@@ -1223,7 +1226,7 @@ fn backing_shortage_preserves_continuation_state_and_unacknowledged_responses() 
             );
             assert!(endpoint.front_outgoing().is_none());
             assert_eq!(
-                core::iter::from_fn(|| NETWORK.alloc())
+                core::iter::from_fn(|| network.alloc())
                     .collect::<Vec<_>>()
                     .len(),
                 3

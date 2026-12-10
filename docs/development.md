@@ -120,7 +120,7 @@ After changing a lockfile, regenerate it instead of editing it by hand:
 python3 tools/notices.py            # --refresh also caches missing upstream licenses for review
 ```
 
-Lakers, xarxa and xarxa-backed Embassy are pinned Git dependencies, which blocks
+Lakers and xarxa-backed Embassy are pinned Git dependencies, which blocks
 crates.io publication. Compatible published releases plus regression validation are
 [release prerequisites](todo.md#release).
 

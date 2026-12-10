@@ -198,7 +198,7 @@ combined and sequential EDHOC with OSCORE. The loss check compares exact reply b
 and every mode must return all 16 network buffers.
 
 - `endpoint_bytes`, `shared_bytes` and `network_state_bytes` cover both peers, and
-  `network_pool_bytes` covers the entire shared pool. These are components of static
+  `network_pool_bytes` covers both peers' pools of eight buffers each. These are components of static
   RAM, not extra allocations.
 - Driver futures are on the measured stack, so don't add them to its peak.
 - The raw-IP link excludes board and radio drivers and the Embassy runner.

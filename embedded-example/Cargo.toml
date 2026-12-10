@@ -15,9 +15,10 @@ embassy-xarxa = ["dep:embassy-net-xarxa", "mai-coap/embassy-net-xarxa-ipv4", "ma
 mai-coap = { path = "..", features = ["server", "embassy-net-ipv4", "embassy-net-ipv6", "embassy-time"] }
 embassy-net = { version = "0.9.1", default-features = false, features = ["udp", "proto-ipv4", "proto-ipv6", "medium-ip"] }
 rand_core = { version = "0.10.1", default-features = false }
-xarxa = { git = "https://github.com/embassy-rs/xarxa", rev = "8f6f33b131deb9ff3290e0e01079537e1ed7b2ad", default-features = false, features = ["udp", "async", "medium-ip", "ipv4", "ipv6", "iface-bind"], optional = true }
-embassy-net-xarxa = { package = "embassy-net", git = "https://github.com/embassy-rs/embassy", rev = "8a940dab0d56a910277b816987e45315ca7979aa", default-features = false, features = ["udp", "medium-ip", "ipv4", "ipv6", "iface-bind"], optional = true }
+xarxa = { version = "0.15.0", default-features = false, features = ["udp", "async", "medium-ip", "ipv4", "ipv6", "iface-bind"], optional = true }
+embassy-net-xarxa = { package = "embassy-net", git = "https://github.com/embassy-rs/embassy", rev = "ebafbf8d60197d70e4bd34d73b24dfb9a7cbff21", default-features = false, features = ["udp", "medium-ip", "ipv4", "ipv6", "iface-bind"], optional = true }
 
 # Share the released time driver with Git Embassy.
 [patch."https://github.com/embassy-rs/embassy"]
-embassy-time = { version = "0.5.1" }
+embassy-time = { version = "0.5.2" }
+embassy-time-driver = { version = "0.2.3" }

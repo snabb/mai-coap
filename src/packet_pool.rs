@@ -263,6 +263,8 @@ impl<const D: usize, const N: usize, S: PacketStorage<D, N>> Drop for PacketPool
 #[cfg(feature = "_xarxa")]
 #[path = "packet_pool/xarxa.rs"]
 mod xarxa;
+#[cfg(all(test, feature = "_xarxa"))]
+pub(crate) use xarxa::TestNetwork;
 #[cfg(feature = "_xarxa")]
 pub use xarxa::XarxaStorage;
 

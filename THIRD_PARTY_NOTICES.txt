@@ -1,7 +1,7 @@
 Third-party runtime notices
 ===========================
 
-Lockfiles SHA-256: d8c019c6ce013d818a73408d27516ea4384b5a23957515e96a171c8844f34804
+Lockfiles SHA-256: 55d62c1c1559636617fa95572c84df4e4edfb86c3b466af965c3b2dbae1bf6a3
 
 This file covers the union of supported runtime graphs, including host examples
 and emulated firmware. Build-only dependencies and proc macros are excluded.
@@ -74,7 +74,7 @@ DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
 
-anstream 1.0.0, anstyle 1.0.14, anstyle-parse 1.0.0, anstyle-query 1.1.5, clap 4.6.8, clap_builder 4.6.7, clap_lex 1.1.2, colorchoice 1.0.5, is_terminal_polyfill 1.70.2
+anstream 1.0.1, anstyle 1.0.15, anstyle-parse 1.0.1, anstyle-query 1.1.6, clap 4.6.10, clap_builder 4.6.10, clap_lex 1.1.2, colorchoice 1.0.6, is_terminal_polyfill 1.70.2
 Selected license: MIT
 
 Copyright (c) Individual contributors
@@ -99,7 +99,7 @@ SOFTWARE.
 
 ==============================================================================
 
-async-channel 2.5.0, async-io 2.6.0, async-signal 0.2.14, async-task 4.7.1, atomic-waker 1.1.2, blocking 1.7.0, concurrent-queue 2.5.0, event-listener 5.4.2, event-listener-strategy 0.5.4, fastrand 2.5.0, futures-lite 2.6.1, group 0.14.0, linux-raw-sys 0.12.1, parking 2.2.1, pin-project-lite 0.2.17, piper 0.2.5, polling 3.11.0, rustix 1.1.6, semihosting 0.1.25
+async-channel 2.5.0, async-io 2.6.0, async-signal 0.2.15, async-task 4.8.0, atomic-waker 1.1.2, blocking 1.7.0, concurrent-queue 2.5.0, event-listener 5.4.2, event-listener-strategy 0.5.4, fastrand 2.5.0, futures-lite 2.7.0, group 0.14.0, linux-raw-sys 0.12.1, parking 2.2.1, pin-project-lite 0.2.19, piper 0.2.5, polling 3.12.0, rustix 1.1.6, semihosting 0.1.26
 Selected license: MIT
 
 Permission is hereby granted, free of charge, to any
@@ -128,7 +128,7 @@ DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
 
-atomic-waker 1.1.2, futures-lite 2.6.1
+atomic-waker 1.1.2, futures-lite 2.7.0
 Selected license: Additional notice
 
 ===============================================================================
@@ -179,7 +179,7 @@ DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
 
-bare-metal 0.2.5, heapless 0.9.3, nb 0.1.3, nb 1.1.0, vcell 0.1.3
+bare-metal 0.2.5, heapless 0.9.4, nb 0.1.3, nb 1.1.0, vcell 0.1.3
 Selected license: MIT
 
 Copyright (c) 2017 Jorge Aparicio
@@ -298,7 +298,7 @@ DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
 
-block-buffer 0.12.1
+block-buffer 0.12.2
 Selected license: MIT
 
 Copyright (c) 2018-2025 The RustCrypto Project Developers
@@ -329,7 +329,7 @@ DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
 
-byteorder 1.5.0
+byteorder 1.5.1
 Selected license: MIT
 
 The MIT License (MIT)
@@ -356,7 +356,7 @@ THE SOFTWARE.
 
 ==============================================================================
 
-ccm 0.6.1, const-oid 0.10.3, cpufeatures 0.3.1, der 0.8.3
+ccm 0.6.1, const-oid 0.10.3, cpufeatures 0.3.2, der 0.8.3
 Selected license: MIT
 
 Copyright (c) 2020-2026 The RustCrypto Project Developers
@@ -480,7 +480,7 @@ DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
 
-cmov 0.5.4, hybrid-array 0.4.15
+cmov 0.5.4, hybrid-array 0.4.16
 Selected license: MIT
 
 Copyright (c) 2022-2026 The RustCrypto Project Developers
@@ -638,7 +638,7 @@ DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
 
-crypto-bigint 0.7.11, sec1 0.8.1
+crypto-bigint 0.7.12, sec1 0.8.1
 Selected license: MIT
 
 Copyright (c) 2021-2026 The RustCrypto Project Developers
@@ -763,7 +763,7 @@ DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
 
-ctutils 0.4.8
+ctutils 0.4.9
 Selected license: MIT
 
 Copyright (c) 2025-2026 The RustCrypto Project Developers
@@ -950,7 +950,7 @@ DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
 
-embassy-executor-timer-queue 0.1.0, embassy-net 0.9.1 (git+https://github.com/embassy-rs/embassy?rev=8a940dab0d56a910277b816987e45315ca7979aa#8a940dab0d56a910277b816987e45315ca7979aa), embassy-net 0.9.1 (registry+https://github.com/rust-lang/crates.io-index), embassy-net-driver 0.2.0, embassy-sync 0.8.0 (git+https://github.com/embassy-rs/embassy?rev=8a940dab0d56a910277b816987e45315ca7979aa#8a940dab0d56a910277b816987e45315ca7979aa), embassy-sync 0.8.0 (registry+https://github.com/rust-lang/crates.io-index), embassy-time 0.5.1, embassy-time-driver 0.2.2, embassy-time-queue-utils 0.3.2
+embassy-executor-timer-queue 0.1.0, embassy-net 0.9.1 (git+https://github.com/embassy-rs/embassy?rev=ebafbf8d60197d70e4bd34d73b24dfb9a7cbff21#ebafbf8d60197d70e4bd34d73b24dfb9a7cbff21), embassy-net 0.9.1 (registry+https://github.com/rust-lang/crates.io-index), embassy-net-driver 0.2.0, embassy-sync 0.8.0, embassy-sync 0.9.0, embassy-time 0.5.2, embassy-time-driver 0.2.3, embassy-time-queue-utils 0.3.2
 Selected license: MIT
 
 Copyright (c) Embassy project contributors
@@ -1249,7 +1249,7 @@ SOFTWARE.
 
 ==============================================================================
 
-getrandom 0.4.3
+getrandom 0.4.4
 Selected license: MIT
 
 Copyright (c) 2018-2026 The rust-random Project Developers
@@ -1680,6 +1680,38 @@ SOFTWARE.
 
 ==============================================================================
 
+mutex-traits 1.0.1
+Selected license: MIT
+
+Copyright (c) Embassy project contributors
+Copyright (c) 2024 Anthony James Munns
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+==============================================================================
+
 nix 0.32.0
 Selected license: MIT
 
@@ -1784,7 +1816,7 @@ DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
 
-rand 0.10.4
+rand 0.10.5
 Selected license: MIT
 
 Copyright 2018 Developers of the Rand project
@@ -1878,7 +1910,7 @@ DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
 
-sha2 0.11.1
+sha2 0.11.3
 Selected license: MIT
 
 Copyright (c) 2016-2026 The RustCrypto Project Developers
@@ -1912,7 +1944,7 @@ DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
 
-signal-hook-registry 1.4.8
+signal-hook-registry 1.4.9
 Selected license: MIT
 
 Copyright (c) 2017 tokio-jsonrpc developers
@@ -2233,7 +2265,7 @@ DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
 
-xarxa 0.1.0, xarxa-driver 0.1.0
+xarxa 0.15.0, xarxa-driver 0.2.0
 Selected license: 0BSD
 
 Copyright (C) xarxa contributors

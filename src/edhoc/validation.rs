@@ -121,7 +121,6 @@ pub(super) fn credential(bytes: &[u8]) -> Result<(), Error> {
                 if (major, confirmation) == (0, 1) {
                     for _ in 0..reader.map()? {
                         // Supported COSE labels all fit the immediate integer form.
-                        // Avoid Lakers' extended i8 decoder (issues 443, 444, 451).
                         let first = *reader.bytes.get(reader.position).ok_or(Error::Malformed)?;
                         if first > 0x17 && !(0x20..=0x37).contains(&first) {
                             return Err(Error::Malformed);

@@ -127,12 +127,12 @@ pub(crate) fn validate_family(
     Err(XarxaError::UnsupportedAddressFamily)
 }
 
-pub(crate) fn payload_capacity(buffer: &xarxa::driver::PacketBuf) -> Option<usize> {
+pub(crate) fn payload_capacity(buffer: &xarxa::driver::DriverBuf) -> Option<usize> {
     buffer.capacity().checked_sub(buffer.headroom())
 }
 
 pub(crate) fn validate_payload_capacity(
-    buffer: &xarxa::driver::PacketBuf,
+    buffer: &xarxa::driver::DriverBuf,
     length: usize,
 ) -> Result<(), XarxaError> {
     let capacity = payload_capacity(buffer).ok_or(XarxaError::InvalidState)?;
@@ -169,10 +169,10 @@ pub(crate) fn send_metadata(
 }
 
 pub(crate) fn receive_metadata(
-    packet: &xarxa::udp::RecvPacket,
+    meta: &UdpMetadata,
+    length: usize,
     index: u32,
 ) -> Result<Metadata, XarxaError> {
-    let meta = packet.meta();
     let local: IpAddr = meta
         .local_addr
         .ok_or(XarxaError::MissingDestination)?
@@ -186,17 +186,17 @@ pub(crate) fn receive_metadata(
     {
         address.set_scope_id(index);
     }
-    Ok(Metadata::new(remote, local, packet.payload().len()).with_interface(Some(index)))
+    Ok(Metadata::new(remote, local, length).with_interface(Some(index)))
 }
 
 /// A received datagram owning its network-pool buffer.
 pub struct XarxaDatagram {
-    pub(crate) packet: xarxa::udp::RecvPacket,
+    pub(crate) buffer: xarxa::Buf,
     pub(crate) metadata: Metadata,
 }
 impl ReceivedPacket for XarxaDatagram {
     fn bytes(&self) -> &[u8] {
-        self.packet.payload()
+        &self.buffer
     }
     fn metadata(&self) -> Metadata {
         self.metadata
@@ -211,7 +211,7 @@ mod native {
     };
     use core::{future::poll_fn, task::Poll};
     use xarxa::{
-        driver::PacketBuf,
+        Buf,
         iface::IfaceHandle,
         udp::{RecvError, SendError, UdpHandle},
     };
@@ -286,7 +286,7 @@ mod native {
         fn poll_send_packet(
             &self,
             meta: UdpMetadata,
-            packet: &mut Option<PacketBuf>,
+            packet: &mut Option<Buf>,
             cx: &mut core::task::Context<'_>,
         ) -> Poll<Result<SendOutcome, XarxaError>> {
             let result = self.access.with_stack(|stack| {
@@ -297,7 +297,7 @@ mod native {
                 let Some(buffer) = packet.take() else {
                     return Poll::Ready(Err(XarxaError::MissingPacket));
                 };
-                match socket.send_packet(buffer, meta) {
+                match socket.send_buf(buffer, meta) {
                     Ok(()) => Poll::Ready(Ok(SendOutcome::Accepted)),
                     Err((error, buffer)) => {
                         *packet = Some(buffer);
@@ -321,16 +321,14 @@ mod native {
 
     /// Owned receive guard that notifies the runner when its buffer is released.
     pub struct NativeDatagram<'a, 'd, A: StackAccess<'d>> {
-        packet: Option<xarxa::udp::RecvPacket>,
+        buffer: Option<Buf>,
         metadata: Metadata,
         access: &'a A,
         marker: core::marker::PhantomData<&'d ()>,
     }
     impl<'d, A: StackAccess<'d>> ReceivedPacket for NativeDatagram<'_, 'd, A> {
         fn bytes(&self) -> &[u8] {
-            self.packet
-                .as_ref()
-                .map_or(&[], xarxa::udp::RecvPacket::payload)
+            self.buffer.as_ref().map_or(&[], |buffer| buffer)
         }
         fn metadata(&self) -> Metadata {
             self.metadata
@@ -338,7 +336,7 @@ mod native {
     }
     impl<'d, A: StackAccess<'d>> Drop for NativeDatagram<'_, 'd, A> {
         fn drop(&mut self) {
-            drop(self.packet.take());
+            drop(self.buffer.take());
             self.access.wake_runner();
         }
     }
@@ -392,7 +390,7 @@ mod native {
             })
             .await?;
             self.access.wake_runner();
-            let metadata = match receive_metadata(&packet, self.index) {
+            let metadata = match receive_metadata(&packet.meta, packet.buf.len(), self.index) {
                 Ok(metadata) => metadata,
                 Err(error) => {
                     drop(packet);
@@ -410,7 +408,7 @@ mod native {
                 return Err(error);
             }
             Ok(NativeDatagram {
-                packet: Some(packet),
+                buffer: Some(packet.buf),
                 metadata,
                 access: &self.access,
                 marker: core::marker::PhantomData,
@@ -444,7 +442,7 @@ mod native {
                 if !socket.is_open() || socket.bound_iface() != Some(self.iface) {
                     return Err(XarxaError::InvalidState);
                 }
-                Ok(socket.alloc())
+                Ok(socket.alloc_buf())
             })?;
             let Some(mut buffer) = buffer else {
                 return Poll::Ready(Ok(SendOutcome::RetryLater));
@@ -455,13 +453,13 @@ mod native {
             self.poll_send_packet(meta, &mut Some(buffer), cx)
         }
     }
-    impl<'d, A: StackAccess<'d>> OwnedDatagramSender<PacketBuf> for &XarxaTransport<'d, A> {
+    impl<'d, A: StackAccess<'d>> OwnedDatagramSender<Buf> for &XarxaTransport<'d, A> {
         fn poll_send_owned(
             &mut self,
             remote: SocketAddr,
             source: Option<IpAddr>,
             interface: Option<u32>,
-            packet: &mut Option<PacketBuf>,
+            packet: &mut Option<Buf>,
             cx: &mut core::task::Context<'_>,
         ) -> Poll<Result<SendOutcome, Self::Error>> {
             validate_family(

@@ -25,7 +25,7 @@ handling, transport and clock traits, and the `CryptoProvider` trait.
 | `shared-counters` | Counter snapshots readable while the driver runs | |
 | `std` | Linux UDP transport and host clock; a `critical-section` implementation | |
 | `embassy-net-ipv4`, `embassy-net-ipv6` | Released `embassy-net` adapter | `embassy-net` |
-| `xarxa-ipv4`, `xarxa-ipv6` | Native xarxa adapter (Git dependency) | `xarxa` |
+| `xarxa-ipv4`, `xarxa-ipv6` | Native xarxa adapter | `xarxa` |
 | `embassy-net-xarxa-ipv4`, `embassy-net-xarxa-ipv6` | Xarxa-backed Embassy adapter (Git dependency) | `embassy-net-xarxa` |
 | `embassy-time` | `time::EmbassyClock` | |
 | `log` or `defmt` | Event logging. Mutually exclusive; `defmt` also formats public errors | |
@@ -73,13 +73,14 @@ counts and drops the datagram and continues. With `log` or `defmt`, the first su
 failure warns about the feature selection. Configure the network medium in your
 application, for example `embassy-net/medium-ip`.
 
-**[Xarxa](https://github.com/embassy-rs/xarxa).** These adapters also need at least one mai-coap family feature. The pinned
-revisions are:
+**[Xarxa](https://github.com/embassy-rs/xarxa).** These adapters also need at least one mai-coap family feature. The
+supported versions are:
 
-| Dependency | Revision |
+| Dependency | Version |
 |---|---|
-| xarxa, xarxa-driver | `8f6f33b131deb9ff3290e0e01079537e1ed7b2ad` |
-| Embassy | `8a940dab0d56a910277b816987e45315ca7979aa` |
+| xarxa | 0.15 |
+| xarxa-driver | 0.2 |
+| Embassy | Git revision `ebafbf8d60197d70e4bd34d73b24dfb9a7cbff21` |
 
 - Select the medium and bind each socket to one known interface, supplying its interface
   ID. Wildcard sockets spanning interfaces are not supported.
@@ -93,7 +94,8 @@ revisions are:
 
   ```toml
   [patch."https://github.com/embassy-rs/embassy"]
-  embassy-time = { version = "0.5.1" }
+  embassy-time = { version = "0.5.2" }
+  embassy-time-driver = { version = "0.2.3" }
   ```
 
 **Validation status.** Both xarxa adapters pass aiocoap interoperability over a loopback
@@ -217,7 +219,8 @@ they increase, raise `CACHED_REPLIES`, `DEDUP_ENTRIES` or `PACKETS`.
 
 With the xarxa adapters, `Endpoint::with_storage` selects packet storage from the
 network pool, and `Endpoint::run_owned` hands sole-owner queued buffers directly to UDP
-through `OwnedDatagramSender`.
+through `OwnedDatagramSender`. Allocate from the stack the transport sends through:
+xarxa panics when a socket sends a buffer from another stack's pool.
 
 - **Which packets transfer.** NON replies and notifications commonly qualify. Packets
   still referenced by an exchange or duplicate cache use a copying send path, so
@@ -230,7 +233,11 @@ through `OwnedDatagramSender`.
   ```text
   sum(endpoint PACKETS) + RX depth + concurrent copying sends
     + buffers held by other sockets, drivers, fragmentation or neighbor queues
+    + 1 + interfaces whose drivers wait for an RX buffer
   ```
+
+  The last term is the reserve socket allocation leaves free for receiving. RX depth
+  includes the buffers the stack has lent to drivers.
 
   A piggybacked ACK reply is owned by both the cache and the send queue, so sending it
   needs a second buffer, and its cached original can occupy a pool buffer for

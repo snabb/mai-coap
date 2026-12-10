@@ -120,8 +120,8 @@ automatically invalidate established contexts.
   don't establish deployed-node interoperability.
 - [ ] Replace the Lakers Git pin with a suitable published release, after regression tests and
   independent interoperability pass.
-- [ ] Replace the xarxa and xarxa-backed Embassy Git pins with coherent published releases, after
-  regression validation. These pins and the Lakers pin block crates.io publication.
+- [ ] Replace the xarxa-backed Embassy Git pin with a published release, after regression
+  validation. This pin and the Lakers pin block crates.io publication.
 
 ## Protocol follow-ups
 

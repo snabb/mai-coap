@@ -547,11 +547,11 @@ mod client_regressions {
     #[cfg(all(feature = "server", feature = "_xarxa"))]
     #[test]
     fn inbound_allocation_releases_waiting_commands_before_the_backoff_deadline() {
-        use xarxa::{Pool, StaticPool};
-        static NETWORK: StaticPool<128, 2> = StaticPool::new();
+        use crate::packet_pool::TestNetwork;
+        let network = TestNetwork::new::<{ 128 + TestNetwork::HEADROOM }, 3>();
         let blocked = Cell::new(true);
         let storage =
-            crate::XarxaStorage::<_, 4>::new(|| if blocked.get() { None } else { NETWORK.alloc() });
+            crate::XarxaStorage::<_, 4>::new(|| if blocked.get() { None } else { network.alloc() });
         let shared = Shared::<128, 1>::new();
         let mut endpoint = Endpoint::<_, 128, 1, 2, 0, 1, 4, 1, 0, 0, 4, _>::with_storage(
             &shared,
@@ -608,7 +608,7 @@ mod client_regressions {
         assert_eq!(endpoint.storage_deadline(), Some(Instant(513)));
         endpoint.complete_outgoing(endpoint.front_outgoing().map_or(Instant(0), |p| p.enqueued));
         assert_eq!(endpoint.storage_deadline(), None);
-        let held = NETWORK.alloc().unwrap();
+        let held = network.alloc().unwrap();
         assert!(matches!(
             endpoint.reserve_packet(None, Instant(512)),
             Err(Error::Capacity)

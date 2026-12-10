@@ -21,10 +21,10 @@ use mai_coap::{
     },
 };
 use xarxa::{
-    Pool, Stack, StaticPool,
+    Buf, Pool, Stack, StaticPool,
     driver::{
-        Capabilities, ChecksumCapabilities, Driver, HardwareAddress, Medium, NotSupported,
-        PacketBuf,
+        Capabilities, ChecksumCapabilities, Driver, DriverBuf, HardwareAddress, Medium,
+        NotSupported, RxWanted,
     },
     iface::IfaceHandle,
     udp::UdpHandle,
@@ -32,13 +32,14 @@ use xarxa::{
 };
 
 const D: usize = 1152;
-const BUFFERS: usize = 16;
+/// Buffers per side: a stack only takes buffers from its own pool.
+const BUFFERS: usize = 8;
 const BODY: [u8; 1024] = [0x5a; 1024];
-type Store = XarxaStorage<fn() -> Option<PacketBuf>, 3>;
+type Store = XarxaStorage<fn() -> Option<Buf>, 3>;
 const ID_CONTEXT_BYTES: usize = 0;
 type Secure = Edhoc<SoftwareCrypto<TestRng>, 1, 1, TrustedPeers<1>, ID_CONTEXT_BYTES>;
 type EndpointType<P> = Endpoint<'static, P, D, 1, 4, 1, 2, 2, 1, 1, 1, 3, Store>;
-static NETWORK: StaticPool<1536, BUFFERS> = StaticPool::new();
+static mut NETWORKS: [StaticPool<1536, BUFFERS>; 2] = [const { StaticPool::new() }; 2];
 static CLIENT_SHARED: Shared<D, 1> = Shared::new();
 static SERVER_SHARED: Shared<D, 1> = Shared::new();
 static mut LINK: MaybeUninit<RefCell<Link>> = MaybeUninit::uninit();
@@ -48,7 +49,8 @@ static mut SECURE_ENDPOINTS: [MaybeUninit<EndpointType<Secure>>; 2] =
     [const { MaybeUninit::uninit() }; 2];
 
 struct Link {
-    packets: [heapless::Deque<PacketBuf, 4>; 2],
+    /// Frames in flight, in buffers of the sending side's pool.
+    packets: [heapless::Deque<DriverBuf, 4>; 2],
     drop_reply: bool,
     saved: [u8; D],
     saved_len: usize,
@@ -70,6 +72,8 @@ impl Link {
 struct Device {
     link: &'static RefCell<Link>,
     side: usize,
+    /// The buffer the next frame is copied into, from this side's stack.
+    empty: Option<DriverBuf>,
 }
 impl Driver for Device {
     fn capabilities(&self) -> Capabilities {
@@ -85,19 +89,31 @@ impl Driver for Device {
     fn register_waker(&mut self, _: &Waker) -> Result<(), NotSupported> {
         Ok(())
     }
-    fn rx_wanted(&mut self) -> usize {
-        0
+    fn rx_wanted(&mut self) -> RxWanted {
+        let starved = self.empty.is_none();
+        RxWanted {
+            count: usize::from(starved),
+            starved,
+        }
     }
-    fn rx_give(&mut self, _: PacketBuf) {
-        panic!("driver never requests empty buffers")
+    fn rx_give(&mut self, buf: DriverBuf) {
+        self.empty = Some(buf);
     }
-    fn receive(&mut self) -> Option<PacketBuf> {
-        self.link.borrow_mut().packets[self.side].pop_front()
+    fn receive(&mut self) -> Option<DriverBuf> {
+        let mut link = self.link.borrow_mut();
+        if link.packets[self.side].is_empty() {
+            return None;
+        }
+        let mut packet = self.empty.take()?;
+        let frame = link.packets[self.side].pop_front().unwrap();
+        packet.set_len(frame.len());
+        packet.copy_from_slice(&frame);
+        Some(packet)
     }
     fn can_transmit(&mut self) -> bool {
         !self.link.borrow().packets[1 - self.side].is_full()
     }
-    fn transmit(&mut self, packet: PacketBuf) -> Result<(), PacketBuf> {
+    fn transmit(&mut self, packet: DriverBuf) -> Result<(), DriverBuf> {
         let mut link = self.link.borrow_mut();
         if self.side == 1 {
             let payload = packet.get(28..).expect("IPv4 UDP datagram");
@@ -138,14 +154,14 @@ fn side(index: usize) -> &'static Side {
     // SAFETY: run initializes the static slots before any allocator or driver runs.
     unsafe { (&*((&raw const SIDES).cast::<MaybeUninit<Side>>().add(index))).assume_init_ref() }
 }
-fn allocate(index: usize) -> Option<PacketBuf> {
+fn allocate(index: usize) -> Option<Buf> {
     let side = side(index);
-    side.stack.borrow_mut().udp_socket(side.socket).alloc()
+    side.stack.borrow_mut().udp_socket(side.socket).alloc_buf()
 }
-fn allocate_client() -> Option<PacketBuf> {
+fn allocate_client() -> Option<Buf> {
     allocate(0)
 }
-fn allocate_server() -> Option<PacketBuf> {
+fn allocate_server() -> Option<Buf> {
     allocate(1)
 }
 #[derive(Clone, Copy)]
@@ -217,13 +233,13 @@ impl<T: DatagramSender> DatagramSender for SocketSender<'_, T> {
         result
     }
 }
-impl<T: OwnedDatagramSender<PacketBuf>> OwnedDatagramSender<PacketBuf> for SocketSender<'_, T> {
+impl<T: OwnedDatagramSender<Buf>> OwnedDatagramSender<Buf> for SocketSender<'_, T> {
     fn poll_send_owned(
         &mut self,
         r: core::net::SocketAddr,
         s: Option<core::net::IpAddr>,
         i: Option<u32>,
-        packet: &mut Option<PacketBuf>,
+        packet: &mut Option<Buf>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<SendOutcome, Self::Error>> {
         let result = self.inner.poll_send_owned(r, s, i, packet, cx);
@@ -302,7 +318,8 @@ fn secure(initiator: bool) -> Secure {
 
 #[inline(never)]
 fn network() {
-    // SAFETY: fixture initialization is single-threaded and each previous run was dropped.
+    // SAFETY: fixture initialization is single-threaded and each previous run, with
+    // the stacks that took the pools, was dropped.
     unsafe {
         let link = (&raw mut LINK).cast::<RefCell<Link>>();
         link.write(RefCell::new(Link::new()));
@@ -314,8 +331,12 @@ fn network() {
             device.write(Device {
                 link: &*link,
                 side: index,
+                empty: None,
             });
-            let mut stack = Stack::new(&NETWORK, index as u64 + 1);
+            let pool = &mut *(&raw mut NETWORKS)
+                .cast::<StaticPool<1536, BUFFERS>>()
+                .add(index);
+            let mut stack = Stack::new(pool, index as u64 + 1);
             let iface = stack.add_iface_borrowed(&mut *device).unwrap();
             let ip: core::net::Ipv4Addr = if index == 0 { "192.0.2.1" } else { "192.0.2.2" }
                 .parse()
@@ -445,7 +466,7 @@ fn scenario<P: Protection>(
             server_bytes,
             size_of::<EndpointType<Secure>>() * 2,
             size_of::<Shared<D, 1>>() * 2,
-            size_of::<StaticPool<1536, BUFFERS>>(),
+            size_of::<StaticPool<1536, BUFFERS>>() * 2,
             size_of::<Side>() * 2 + size_of::<Device>() * 2 + size_of::<RefCell<Link>>(),
             client_socket.owned.get() + server_socket.owned.get(),
             client_socket.copied.get() + server_socket.copied.get()
@@ -453,7 +474,8 @@ fn scenario<P: Protection>(
     }
 }
 fn cleanup() {
-    // SAFETY: run has already dropped both endpoints and their driver futures.
+    // SAFETY: run has already dropped both endpoints and their driver futures. Each
+    // stack goes before the device it borrows.
     unsafe {
         for index in 0..2 {
             core::ptr::drop_in_place(
@@ -462,15 +484,27 @@ fn cleanup() {
                     .add(index)
                     .cast::<Side>(),
             );
+            core::ptr::drop_in_place(
+                (&raw mut DEVICES)
+                    .cast::<MaybeUninit<Device>>()
+                    .add(index)
+                    .cast::<Device>(),
+            );
         }
         core::ptr::drop_in_place((&raw mut LINK).cast::<RefCell<Link>>());
     }
-    let mut reclaimed = [const { None }; BUFFERS];
-    for slot in &mut reclaimed {
-        *slot = Some(NETWORK.alloc().expect("network buffer leaked"));
+    // SAFETY: the stacks that took the pools have been dropped.
+    let pools = unsafe { &*(&raw const NETWORKS) };
+    let mut free = 0;
+    for pool in pools {
+        let mut reclaimed = [const { None }; BUFFERS];
+        for slot in &mut reclaimed {
+            *slot = Some(pool.alloc().expect("network buffer leaked"));
+        }
+        assert!(pool.alloc().is_none());
+        free += reclaimed.len();
     }
-    assert!(NETWORK.alloc().is_none());
-    semihosting::println!("xarxa pool: free={} buffers={}", reclaimed.len(), BUFFERS);
+    semihosting::println!("xarxa pool: free={} buffers={}", free, BUFFERS * 2);
 }
 // Keep configuration formatting out of the measured driver frame.
 #[inline(never)]

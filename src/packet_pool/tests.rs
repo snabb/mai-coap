@@ -88,20 +88,17 @@ fn encoding_requires_unique_live_ownership_and_clears_failed_output() {
 #[cfg(feature = "_xarxa")]
 mod owned {
     use super::*;
-    use crate::packet_pool::XarxaStorage;
-    use xarxa::{Pool, StaticPool};
+    use crate::packet_pool::{TestNetwork, XarxaStorage};
+
+    const BUFFER: usize = 128 + TestNetwork::HEADROOM;
 
     #[test]
     fn network_buffer_is_direct_and_only_unique_owners_can_transfer_it() {
-        static NETWORK: StaticPool<128, 1> = StaticPool::new();
-        let storage = XarxaStorage::<_, 1>::new(|| {
-            let mut buffer = NETWORK.alloc()?;
-            buffer.reserve(32);
-            Some(buffer)
-        });
-        let mut pool = PacketPool::<64, 1, _>::with_storage(storage);
+        let network = TestNetwork::new::<BUFFER, 2>();
+        let headroom = network.alloc().unwrap().headroom();
+        let mut pool = PacketPool::<64, 1, _>::with_storage(XarxaStorage::new(|| network.alloc()));
         let packet = pool.reserve().unwrap();
-        assert!(NETWORK.alloc().is_none());
+        assert!(network.alloc().is_none());
         let output = pool
             .encode(&packet, |bytes| {
                 bytes[..4].copy_from_slice(b"wire");
@@ -114,20 +111,20 @@ mod owned {
         pool.release(shared);
         let buffer = pool.owned_buffer(&packet).unwrap().take().unwrap();
         assert_eq!(buffer.as_ptr(), output);
-        assert_eq!(&*buffer, b"wire");
-        assert_eq!(buffer.headroom(), 32);
+        assert_eq!(&**buffer, b"wire");
+        assert_eq!(buffer.headroom(), headroom);
         assert!(pool.get(&packet).is_none());
         *pool.owned_buffer(&packet).unwrap() = Some(buffer);
         assert_eq!(pool.get(&packet), Some(&b"wire"[..]));
         pool.release(packet);
-        assert!(NETWORK.alloc().is_some());
+        assert!(network.alloc().is_some());
     }
 
     #[test]
     fn exhaustion_and_undersized_buffers_preserve_logical_capacity() {
-        static NETWORK: StaticPool<128, 1> = StaticPool::new();
-        let held = NETWORK.alloc().unwrap();
-        let mut pool = PacketPool::<64, 1, _>::with_storage(XarxaStorage::new(|| NETWORK.alloc()));
+        let network = TestNetwork::new::<BUFFER, 2>();
+        let held = network.alloc().unwrap();
+        let mut pool = PacketPool::<64, 1, _>::with_storage(XarxaStorage::new(|| network.alloc()));
         assert_eq!(pool.reserve(), Err(Error::Capacity));
         assert_eq!(pool.available(), 1);
         drop(held);
@@ -135,16 +132,16 @@ mod owned {
         pool.release(packet);
         drop(pool);
         let mut undersized =
-            PacketPool::<129, 1, _>::with_storage(XarxaStorage::new(|| NETWORK.alloc()));
+            PacketPool::<{ BUFFER + 1 }, 1, _>::with_storage(XarxaStorage::new(|| network.alloc()));
         assert_eq!(undersized.reserve(), Err(Error::InvalidStorage));
         assert_eq!(undersized.available(), 1);
-        assert!(NETWORK.alloc().is_some());
+        assert!(network.alloc().is_some());
     }
 
     #[test]
     fn failed_encoding_empties_payload_and_pool_drop_releases_buffers() {
-        static NETWORK: StaticPool<128, 1> = StaticPool::new();
-        let mut pool = PacketPool::<64, 1, _>::with_storage(XarxaStorage::new(|| NETWORK.alloc()));
+        let network = TestNetwork::new::<BUFFER, 2>();
+        let mut pool = PacketPool::<64, 1, _>::with_storage(XarxaStorage::new(|| network.alloc()));
         let packet = pool.reserve().unwrap();
         assert_eq!(
             pool.encode(&packet, |bytes| {
@@ -157,7 +154,7 @@ mod owned {
         assert_eq!(pool.encode(&packet, |_| Ok((65, ()))), Err(Error::Capacity));
         assert_eq!(pool.get(&packet), Some(&b""[..]));
         drop(pool);
-        let mut recovered = NETWORK.alloc().unwrap();
-        assert!(recovered.storage_mut()[..64].iter().all(|byte| *byte == 0));
+        let mut recovered = network.alloc().unwrap();
+        assert!(recovered.storage_mut().iter().all(|byte| *byte == 0));
     }
 }

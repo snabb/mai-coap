@@ -8,9 +8,10 @@ use core::net::{IpAddr, SocketAddr};
 use core::task::{Context, Poll};
 use embassy_net_xarxa::{
     TryError,
-    udp::{IfaceHandle, RecvError, SendError, UdpSocket},
+    iface::IfaceHandle,
+    udp::{RecvError, SendError, UdpSocket},
 };
-use xarxa::driver::PacketBuf;
+use xarxa::Buf;
 
 static WARNED: critical_section::Mutex<core::cell::Cell<bool>> =
     critical_section::Mutex::new(core::cell::Cell::new(false));
@@ -94,17 +95,18 @@ impl DatagramReceiver for &EmbassyXarxaTransport<'_, '_> {
     }
     async fn receive<'a>(&'a mut self, _: &'a mut [u8]) -> Result<Self::Packet<'a>, Self::Error> {
         self.validate_socket()?;
-        let packet = self.socket.recv().await.map_err(|error| match error {
+        let (buffer, meta) = self.socket.recv().await.map_err(|error| match error {
             RecvError::InvalidState => XarxaError::InvalidState,
+            #[allow(unreachable_patterns, reason = "ICMP errors are behind a feature")]
             _ => XarxaError::ReceiveDropped,
         })?;
-        let metadata = receive_metadata(&packet, self.index)?;
+        let metadata = receive_metadata(&meta, buffer.len(), self.index)?;
         receive_family(
             metadata,
             cfg!(feature = "embassy-net-xarxa-ipv4"),
             cfg!(feature = "embassy-net-xarxa-ipv6"),
         )?;
-        Ok(XarxaDatagram { packet, metadata })
+        Ok(XarxaDatagram { buffer, metadata })
     }
 }
 impl DatagramSender for &EmbassyXarxaTransport<'_, '_> {
@@ -139,13 +141,13 @@ impl DatagramSender for &EmbassyXarxaTransport<'_, '_> {
         self.send_packet(meta, &mut Some(buffer))
     }
 }
-impl OwnedDatagramSender<PacketBuf> for &EmbassyXarxaTransport<'_, '_> {
+impl OwnedDatagramSender<Buf> for &EmbassyXarxaTransport<'_, '_> {
     fn poll_send_owned(
         &mut self,
         remote: SocketAddr,
         source: Option<IpAddr>,
         interface: Option<u32>,
-        packet: &mut Option<PacketBuf>,
+        packet: &mut Option<Buf>,
         _: &mut Context<'_>,
     ) -> Poll<Result<SendOutcome, Self::Error>> {
         validate_family(
@@ -165,11 +167,11 @@ impl EmbassyXarxaTransport<'_, '_> {
     fn send_packet(
         &self,
         meta: xarxa::udp::UdpMetadata,
-        packet: &mut Option<PacketBuf>,
+        packet: &mut Option<Buf>,
     ) -> Poll<Result<SendOutcome, XarxaError>> {
         self.validate_socket()?;
         let buffer = packet.take().ok_or(XarxaError::MissingPacket)?;
-        Poll::Ready(match self.socket.try_send_packet_to(buffer, meta) {
+        Poll::Ready(match self.socket.try_send(buffer, meta) {
             Ok(()) => Ok(SendOutcome::Accepted),
             Err((error, buffer)) => {
                 *packet = Some(buffer);

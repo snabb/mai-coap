@@ -17,24 +17,35 @@ use std::{
     error::Error,
     io,
     io::Write,
-    net::{SocketAddr, UdpSocket},
+    net::{Ipv4Addr, SocketAddr, UdpSocket},
     rc::Rc,
     time::Duration,
 };
 use xarxa::{
-    Pool, StaticPool,
+    StaticPool,
     driver::{
-        Capabilities, ChecksumCapabilities, Driver, HardwareAddress, Medium, NotSupported,
-        PacketBuf,
+        Capabilities, ChecksumCapabilities, Driver, DriverBuf, HardwareAddress, Medium,
+        NotSupported, RxWanted,
     },
     wire::{IpCidr, Ipv4Packet, UdpPacket},
 };
 
-static POOL: StaticPool<1536, 64> = StaticPool::new();
+// xarxa takes no loopback address on an interface, and drops packets from its
+// own address. So in the stack the device is `DEVICE` and each loopback peer is
+// `PEER`: peers share the address last heard from, and differ by port.
+const DEVICE: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
+const PEER: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
+fn pool() -> &'static mut StaticPool<1536, 64> {
+    Box::leak(Box::new(StaticPool::new()))
+}
 struct Device {
     socket: UdpSocket,
     local: std::net::SocketAddrV4,
     failure: Rc<RefCell<Option<io::Error>>>,
+    /// The buffer the next datagram is read into.
+    empty: Option<DriverBuf>,
+    /// The loopback address `PEER` stands for.
+    peer: Ipv4Addr,
 }
 impl Driver for Device {
     fn capabilities(&self) -> Capabilities {
@@ -50,13 +61,20 @@ impl Driver for Device {
     fn register_waker(&mut self, _: &Waker) -> Result<(), NotSupported> {
         Ok(())
     }
-    fn rx_wanted(&mut self) -> usize {
-        0
+    fn rx_wanted(&mut self) -> RxWanted {
+        let starved = self.empty.is_none();
+        RxWanted {
+            count: usize::from(starved),
+            starved,
+        }
     }
-    fn rx_give(&mut self, _: PacketBuf) {}
-    fn receive(&mut self) -> Option<PacketBuf> {
-        let mut packet = POOL.alloc()?;
-        packet.set_len(1536);
+    fn rx_give(&mut self, buf: DriverBuf) {
+        self.empty = Some(buf);
+    }
+    fn receive(&mut self) -> Option<DriverBuf> {
+        let packet = self.empty.as_mut()?;
+        let capacity = packet.capacity();
+        packet.set_len(capacity);
         let (length, remote) = match self.socket.recv_from(&mut packet[28..]) {
             Ok((length, SocketAddr::V4(remote))) => (length, remote),
             Ok(_) => return None,
@@ -66,14 +84,16 @@ impl Driver for Device {
                 return None;
             }
         };
+        let mut packet = self.empty.take()?;
         packet.set_len(28 + length);
         packet[..28].fill(0);
         packet[0] = 0x45;
         packet[2..4].copy_from_slice(&((28 + length) as u16).to_be_bytes());
         packet[8] = 64;
         packet[9] = 17;
-        packet[12..16].copy_from_slice(&remote.ip().octets());
-        packet[16..20].copy_from_slice(&self.local.ip().octets());
+        self.peer = *remote.ip();
+        packet[12..16].copy_from_slice(&PEER.octets());
+        packet[16..20].copy_from_slice(&DEVICE.octets());
         packet[20..22].copy_from_slice(&remote.port().to_be_bytes());
         packet[22..24].copy_from_slice(&self.local.port().to_be_bytes());
         packet[24..26].copy_from_slice(&((8 + length) as u16).to_be_bytes());
@@ -82,14 +102,16 @@ impl Driver for Device {
     fn can_transmit(&mut self) -> bool {
         self.failure.borrow().is_none()
     }
-    fn transmit(&mut self, mut packet: PacketBuf) -> Result<(), PacketBuf> {
+    fn transmit(&mut self, mut packet: DriverBuf) -> Result<(), DriverBuf> {
         let result = (|| -> io::Result<()> {
             let mut ip = Ipv4Packet::new_checked(&mut packet[..])
                 .map_err(|_| io::Error::other("invalid emitted IPv4 packet"))?;
-            let destination = ip.dst_addr();
+            if ip.dst_addr() != PEER {
+                return Err(io::Error::other("emitted IPv4 packet to an unknown peer"));
+            }
             let udp = UdpPacket::new_checked(ip.payload_mut())
                 .map_err(|_| io::Error::other("invalid emitted UDP packet"))?;
-            let remote = SocketAddr::from((destination, udp.dst_port()));
+            let remote = SocketAddr::from((self.peer, udp.dst_port()));
             self.socket.send_to(udp.payload(), remote)?;
             Ok(())
         })();
@@ -143,17 +165,19 @@ pub fn serve<P: Protection, A: Application<1152>>(
         socket,
         local,
         failure: failure.clone(),
+        empty: None,
+        peer: Ipv4Addr::LOCALHOST,
     };
     #[cfg(feature = "embassy-net-xarxa-ipv4")]
     if std::env::var("MAI_COAP_XARXA").as_deref() == Ok("embassy") {
         return serve_embassy(device, shared, protection, application, policy);
     }
 
-    let mut stack = xarxa::Stack::new(&POOL, 123);
+    let mut stack = xarxa::Stack::new(pool(), 123);
     let iface = stack.add_iface_borrowed(&mut device)?;
     stack
         .iface(iface)
-        .add_ip_addr(IpCidr::new((*local.ip()).into(), 8))?;
+        .add_ip_addr(IpCidr::new(DEVICE.into(), 24))?;
     let handle = stack.add_udp_socket()?;
     stack.udp_socket(handle).bind_to_iface(Some(iface))?;
     stack.udp_socket(handle).bind(local.port(), 0)?;
@@ -165,8 +189,9 @@ pub fn serve<P: Protection, A: Application<1152>>(
         requested: &requested,
         waker: &waker,
     };
-    let storage =
-        XarxaStorage::<_, 40>::new(|| access.with_stack(|stack| stack.udp_socket(handle).alloc()));
+    let storage = XarxaStorage::<_, 40>::new(|| {
+        access.with_stack(|stack| stack.udp_socket(handle).alloc_buf())
+    });
     let mut endpoint = DefaultEndpoint::with_storage(shared, protection, storage)?;
     let mut transport = XarxaTransport::new(access, handle, iface, 1)?;
     let clock = StdClock::default();
@@ -213,9 +238,9 @@ fn serve_embassy<P: Protection, A: Application<1152>>(
     let local = device.local;
     let failure = device.failure.clone();
     let mut storage = embassy_net_xarxa::StackStorage::new();
-    let (stack, mut runner) = embassy_net_xarxa::Stack::new(&mut storage, &POOL, 123);
+    let (stack, mut runner) = embassy_net_xarxa::Stack::new(&mut storage, pool(), 123);
     let iface = stack.add_iface_borrowed(&mut device)?;
-    iface.add_ip_addr(IpCidr::new((*local.ip()).into(), 8))?;
+    iface.add_ip_addr(IpCidr::new(DEVICE.into(), 24))?;
     let iface = iface.handle();
     let mut socket = embassy_net_xarxa::udp::UdpSocket::new(stack)?;
     socket.bind_to_iface(Some(iface))?;

@@ -14,14 +14,18 @@ use mai_coap::transport::{
 use std::cell::Cell;
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 use xarxa::{
-    Pool, StaticPool,
+    Buf, StaticPool,
     driver::{
-        Capabilities, ChecksumCapabilities, Driver, HardwareAddress, Medium, NotSupported,
-        PacketBuf,
+        Capabilities, ChecksumCapabilities, Driver, DriverBuf, HardwareAddress, Medium,
+        NotSupported, RxWanted,
     },
     iface::IfaceHandle,
     wire::IpCidr,
 };
+
+/// Buffers the stack keeps from sockets: the device's receive buffer, and its
+/// own reserve.
+const KEPT: usize = 2;
 
 trait Attempt: DatagramSender {
     async fn send(
@@ -50,8 +54,13 @@ impl<T: DatagramSender> Attempt for T {}
 
 #[derive(Default)]
 struct Link {
-    rx: VecDeque<PacketBuf>,
-    tx: VecDeque<PacketBuf>,
+    /// Frames waiting for the device's receive buffer.
+    rx: VecDeque<Vec<u8>>,
+    /// The device's one receive buffer, given by the stack.
+    empty: Option<DriverBuf>,
+    /// Where the last frame received went, for identity checks.
+    received: Option<*const u8>,
+    tx: VecDeque<DriverBuf>,
     blocked: bool,
     waker: Option<Waker>,
 }
@@ -71,19 +80,32 @@ impl Driver for Device {
         self.0.borrow_mut().waker = Some(waker.clone());
         Ok(())
     }
-    fn rx_wanted(&mut self) -> usize {
-        0
+    fn rx_wanted(&mut self) -> RxWanted {
+        let starved = self.0.borrow().empty.is_none();
+        RxWanted {
+            count: usize::from(starved),
+            starved,
+        }
     }
-    fn rx_give(&mut self, _: PacketBuf) {
-        panic!("test driver never requests empty buffers");
+    fn rx_give(&mut self, buf: DriverBuf) {
+        assert!(self.0.borrow_mut().empty.replace(buf).is_none());
     }
-    fn receive(&mut self) -> Option<PacketBuf> {
-        self.0.borrow_mut().rx.pop_front()
+    fn receive(&mut self) -> Option<DriverBuf> {
+        let mut link = self.0.borrow_mut();
+        if link.rx.is_empty() {
+            return None;
+        }
+        let mut packet = link.empty.take()?;
+        let frame = link.rx.pop_front().unwrap();
+        packet.set_len(frame.len());
+        packet.copy_from_slice(&frame);
+        link.received = Some(packet.as_ptr());
+        Some(packet)
     }
     fn can_transmit(&mut self) -> bool {
         !self.0.borrow().blocked
     }
-    fn transmit(&mut self, packet: PacketBuf) -> Result<(), PacketBuf> {
+    fn transmit(&mut self, packet: DriverBuf) -> Result<(), DriverBuf> {
         let mut link = self.0.borrow_mut();
         if link.blocked {
             Err(packet)
@@ -130,16 +152,11 @@ fn wire_ip(ip: IpAddr) -> xarxa::wire::IpAddr {
         _ => panic!("disabled address family"),
     }
 }
-fn incoming(
-    pool: &'static StaticPool<1536, 8>,
-    bytes: &[u8],
-    ipv6: bool,
-) -> (PacketBuf, *const u8) {
+/// Queues a frame on the link, returning the offset of its UDP payload.
+fn incoming(link: &RefCell<Link>, bytes: &[u8], ipv6: bool) -> usize {
     let (source, local, _) = addresses(ipv6);
     let header = if source.is_ipv4() { 20 } else { 40 };
-    let mut packet = pool.alloc().unwrap();
-    packet.set_len(header + 8 + bytes.len());
-    packet.fill(0);
+    let mut packet = vec![0; header + 8 + bytes.len()];
     match (source, local) {
         (IpAddr::V4(source), IpAddr::V4(local)) => {
             let length = packet.len() as u16;
@@ -165,8 +182,12 @@ fn incoming(
     packet[header + 4..header + 6].copy_from_slice(&((8 + bytes.len()) as u16).to_be_bytes());
     packet[header + 6..header + 8].copy_from_slice(&0xffffu16.to_be_bytes());
     packet[header + 8..].copy_from_slice(bytes);
-    let payload = packet[header + 8..].as_ptr();
-    (packet, payload)
+    link.borrow_mut().rx.push_back(packet);
+    header + 8
+}
+/// Where the payload of the last frame the device received is.
+fn received(link: &RefCell<Link>, offset: usize) -> *const u8 {
+    link.borrow().received.unwrap().wrapping_add(offset)
 }
 fn assert_tx_source(frame: &[u8], expected: IpAddr) {
     match expected {
@@ -174,9 +195,7 @@ fn assert_tx_source(frame: &[u8], expected: IpAddr) {
         IpAddr::V6(ip) => assert_eq!(&frame[8..24], &ip.octets()),
     }
 }
-fn buffer(pool: &'static impl Pool) -> PacketBuf {
-    let mut packet = pool.alloc().unwrap();
-    packet.reserve(128);
+fn reply(mut packet: Buf) -> Buf {
     packet.set_len(5);
     packet.copy_from_slice(b"reply");
     packet
@@ -199,8 +218,8 @@ mod native {
     fn remote() -> SocketAddr {
         super::remote(cfg!(feature = "xarxa-ipv6"))
     }
-    fn incoming(pool: &'static StaticPool<1536, 8>, bytes: &[u8]) -> (PacketBuf, *const u8) {
-        super::incoming(pool, bytes, cfg!(feature = "xarxa-ipv6"))
+    fn incoming(link: &RefCell<Link>, bytes: &[u8]) -> usize {
+        super::incoming(link, bytes, cfg!(feature = "xarxa-ipv6"))
     }
     fn assert_packet(packet: &impl ReceivedPacket, identity: *const u8, bytes: &[u8]) {
         super::assert_packet(packet, identity, bytes, cfg!(feature = "xarxa-ipv6"))
@@ -221,7 +240,6 @@ mod native {
         }
     }
     struct Fixture {
-        pool: &'static StaticPool<1536, 8>,
         link: Rc<RefCell<Link>>,
         access: Access,
         iface: IfaceHandle,
@@ -229,7 +247,7 @@ mod native {
     }
     impl Fixture {
         fn new() -> Self {
-            let pool = Box::leak(Box::new(StaticPool::new()));
+            let pool = Box::leak(Box::new(StaticPool::<1536, 8>::new()));
             let link = Rc::new(RefCell::new(Link::default()));
             let driver = Box::leak(Box::new(Device(link.clone())));
             let mut stack = xarxa::Stack::new(pool, 1);
@@ -254,12 +272,15 @@ mod native {
                 wakes: Rc::new(Cell::new(0)),
             };
             Self {
-                pool,
                 link,
                 access,
                 iface,
                 handle,
             }
+        }
+        fn buffer(&self) -> Option<Buf> {
+            self.access
+                .with_stack(|stack| stack.udp_socket(self.handle).alloc_buf())
         }
         fn transport(&self) -> XarxaTransport<'static, Access> {
             XarxaTransport::new(self.access.clone(), self.handle, self.iface, 7).unwrap()
@@ -280,19 +301,15 @@ mod native {
         assert!(poll(pending.as_mut()).is_pending());
         drop(pending);
         let bytes = vec![0x42; 1153];
-        let (packet, identity) = incoming(fixture.pool, &bytes);
-        fixture.link.borrow_mut().rx.push_back(packet);
+        let offset = incoming(&fixture.link, &bytes);
         fixture.tick();
         let packet = ready(transport.receive(&mut scratch)).unwrap();
-        assert_packet(&packet, identity, &bytes);
+        assert_packet(&packet, received(&fixture.link, offset), &bytes);
         let wakes = fixture.access.wakes.get();
         drop(packet);
         assert!(fixture.access.wakes.get() > wakes);
-        let mut reclaimed = Vec::new();
-        while let Some(packet) = fixture.pool.alloc() {
-            reclaimed.push(packet);
-        }
-        assert_eq!(reclaimed.len(), 8);
+        let reclaimed: Vec<_> = core::iter::from_fn(|| fixture.buffer()).collect();
+        assert_eq!(reclaimed.len(), 8 - KEPT);
         assert_eq!(
             core::mem::size_of_val(&<&XarxaTransport<'static, Access>>::receive_buffer::<1152>()),
             0
@@ -303,7 +320,7 @@ mod native {
         let fixture = Fixture::new();
         let transport = fixture.transport();
         let mut transport = &transport;
-        let mut packet = Some(buffer(fixture.pool));
+        let mut packet = fixture.buffer().map(reply);
         let identity = packet.as_ref().unwrap().as_ptr();
         assert_eq!(
             ready(transport.send_owned(remote(), None, Some(8), &mut packet)),
@@ -328,7 +345,7 @@ mod native {
     }
     #[test]
     fn tr_7_native_one_buffer_cache_cannot_deadlock_copy_send() {
-        let pool = Box::leak(Box::new(StaticPool::<1536, 1>::new()));
+        let pool = Box::leak(Box::new(StaticPool::<1536, { 1 + KEPT }>::new()));
         let driver = Box::leak(Box::new(Device(Rc::new(RefCell::new(Link::default())))));
         let mut stack = xarxa::Stack::new(pool, 1);
         let iface = stack.add_iface_borrowed(driver).unwrap();
@@ -343,9 +360,13 @@ mod native {
             stack: Rc::new(RefCell::new(stack)),
             wakes: Rc::new(Cell::new(0)),
         };
+        let retained = reply(
+            access
+                .with_stack(|stack| stack.udp_socket(handle).alloc_buf())
+                .unwrap(),
+        );
         let transport = XarxaTransport::new(access, handle, iface, 7).unwrap();
         let mut transport = &transport;
-        let retained = buffer(pool);
         let identity = retained.as_ptr();
         assert_eq!(
             ready(transport.send(remote(), None, None, &retained)),
@@ -360,7 +381,7 @@ mod native {
         let fixture = Fixture::new();
         let transport = fixture.transport();
         let mut transport = &transport;
-        let mut packet = Some(buffer(fixture.pool));
+        let mut packet = fixture.buffer().map(reply);
         let identity = packet.as_ref().unwrap().as_ptr();
         let mut unavailable = remote();
         unavailable.set_port(0);
@@ -398,7 +419,7 @@ mod native {
             } else {
                 assert_eq!(result, Err(XarxaError::UnsupportedAddressFamily));
             }
-            let mut packet = Some(buffer(fixture.pool));
+            let mut packet = fixture.buffer().map(reply);
             let identity = packet.as_ref().unwrap().as_ptr();
             let result =
                 ready(transport.send_owned(super::remote(family), None, None, &mut packet));
@@ -417,10 +438,7 @@ mod native {
         let fixture = Fixture::new();
         let transport = fixture.transport();
         let mut transport = &transport;
-        let mut retained = Vec::new();
-        while let Some(packet) = fixture.pool.alloc() {
-            retained.push(packet);
-        }
+        let retained: Vec<_> = core::iter::from_fn(|| fixture.buffer()).collect();
         let mut send = Box::pin(transport.send(remote(), None, None, b"reply"));
         assert_eq!(
             poll(send.as_mut()),
@@ -442,8 +460,8 @@ mod embassy {
     fn remote() -> SocketAddr {
         super::remote(cfg!(feature = "embassy-net-xarxa-ipv6"))
     }
-    fn incoming(pool: &'static StaticPool<1536, 8>, bytes: &[u8]) -> (PacketBuf, *const u8) {
-        super::incoming(pool, bytes, cfg!(feature = "embassy-net-xarxa-ipv6"))
+    fn incoming(link: &RefCell<Link>, bytes: &[u8]) -> usize {
+        super::incoming(link, bytes, cfg!(feature = "embassy-net-xarxa-ipv6"))
     }
     fn assert_packet(packet: &impl ReceivedPacket, identity: *const u8, bytes: &[u8]) {
         super::assert_packet(
@@ -458,11 +476,10 @@ mod embassy {
     fn setup<const COUNT: usize>() -> (
         embassy_net_xarxa::Stack<'static>,
         embassy_net_xarxa::Runner<'static>,
-        &'static StaticPool<1536, COUNT>,
         Rc<RefCell<Link>>,
         IfaceHandle,
     ) {
-        let pool = Box::leak(Box::new(StaticPool::new()));
+        let pool = Box::leak(Box::new(StaticPool::<1536, COUNT>::new()));
         let storage = Box::leak(Box::new(embassy_net_xarxa::StackStorage::new()));
         let (stack, runner) = embassy_net_xarxa::Stack::new(storage, pool, 1);
         let link = Rc::new(RefCell::new(Link::default()));
@@ -479,7 +496,7 @@ mod embassy {
                     .unwrap();
             }
         }
-        (stack, runner, pool, link, iface.handle())
+        (stack, runner, link, iface.handle())
     }
     fn socket(
         stack: embassy_net_xarxa::Stack<'static>,
@@ -492,7 +509,7 @@ mod embassy {
     }
     #[test]
     fn tr_7_embassy_receive_retains_identity_and_large_datagram_length() {
-        let (stack, mut runner, pool, link, iface) = setup::<8>();
+        let (stack, mut runner, link, iface) = setup::<8>();
         let socket = socket(stack, iface);
         let transport = EmbassyXarxaTransport::new(&socket, iface, 7).unwrap();
         let mut transport = &transport;
@@ -501,11 +518,10 @@ mod embassy {
         assert!(poll(receive.as_mut()).is_pending());
         drop(receive);
         let bytes = vec![0x42; 1153];
-        let (packet, identity) = incoming(pool, &bytes);
-        link.borrow_mut().rx.push_back(packet);
+        let offset = incoming(&link, &bytes);
         assert!(poll(core::pin::pin!(runner.run())).is_pending());
         let packet = ready(transport.receive(&mut scratch)).unwrap();
-        assert_packet(&packet, identity, &bytes);
+        assert_packet(&packet, received(&link, offset), &bytes);
         drop(packet);
         assert_eq!(
             core::mem::size_of_val(&<&EmbassyXarxaTransport<'_, '_>>::receive_buffer::<1152>()),
@@ -514,11 +530,11 @@ mod embassy {
     }
     #[test]
     fn tr_7_embassy_owned_send_restores_packet_before_cancel_and_transfers_identity() {
-        let (stack, _, pool, link, iface) = setup::<8>();
+        let (stack, _, link, iface) = setup::<8>();
         let socket = socket(stack, iface);
         let transport = EmbassyXarxaTransport::new(&socket, iface, 7).unwrap();
         let mut transport = &transport;
-        let mut packet = Some(buffer(pool));
+        let mut packet = socket.try_alloc().map(reply);
         let identity = packet.as_ref().unwrap().as_ptr();
         assert_eq!(
             ready(transport.send_owned(remote(), None, Some(8), &mut packet)),
@@ -554,7 +570,7 @@ mod embassy {
     }
     #[test]
     fn tr_6_embassy_family_selection_is_independent_of_native() {
-        let (stack, _, pool, _, iface) = setup::<8>();
+        let (stack, _, _, iface) = setup::<8>();
         let socket = socket(stack, iface);
         let transport = EmbassyXarxaTransport::new(&socket, iface, 7).unwrap();
         let mut transport = &transport;
@@ -568,7 +584,7 @@ mod embassy {
             } else {
                 assert_eq!(result, Err(XarxaError::UnsupportedAddressFamily));
             }
-            let mut packet = Some(buffer(pool));
+            let mut packet = socket.try_alloc().map(reply);
             let identity = packet.as_ref().unwrap().as_ptr();
             let result =
                 ready(transport.send_owned(super::remote(family), None, None, &mut packet));
@@ -584,11 +600,11 @@ mod embassy {
 
     #[test]
     fn tr_5_embassy_persistent_device_backpressure_returns_to_driver() {
-        let (stack, _, pool, link, iface) = setup::<8>();
+        let (stack, _, link, iface) = setup::<8>();
         let socket = socket(stack, iface);
         let transport = EmbassyXarxaTransport::new(&socket, iface, 7).unwrap();
         let mut transport = &transport;
-        let mut packet = Some(buffer(pool));
+        let mut packet = socket.try_alloc().map(reply);
         let identity = packet.as_ref().unwrap().as_ptr();
         link.borrow_mut().blocked = true;
         let mut send = Box::pin(transport.send_owned(remote(), None, None, &mut packet));
@@ -608,19 +624,16 @@ mod embassy {
             Poll::Ready(Ok(SendOutcome::RetryLater))
         );
         drop(send);
-        let mut reclaimed = Vec::new();
-        while let Some(packet) = pool.alloc() {
-            reclaimed.push(packet);
-        }
-        assert_eq!(reclaimed.len(), 8);
+        let reclaimed: Vec<_> = core::iter::from_fn(|| socket.try_alloc()).collect();
+        assert_eq!(reclaimed.len(), 8 - KEPT);
     }
     #[test]
     fn tr_5_embassy_permanent_error_restores_packet_and_no_buffer_returns() {
-        let (stack, _, pool, link, iface) = setup::<8>();
+        let (stack, _, link, iface) = setup::<8>();
         let socket = socket(stack, iface);
         let transport = EmbassyXarxaTransport::new(&socket, iface, 7).unwrap();
         let mut transport = &transport;
-        let mut packet = Some(buffer(pool));
+        let mut packet = socket.try_alloc().map(reply);
         let identity = packet.as_ref().unwrap().as_ptr();
         let mut unavailable = remote();
         unavailable.set_port(0);
@@ -631,10 +644,7 @@ mod embassy {
         assert_eq!(packet.as_ref().unwrap().as_ptr(), identity);
         assert_eq!(packet.as_ref().unwrap().as_ref(), b"reply");
         drop(packet);
-        let mut retained = Vec::new();
-        while let Some(packet) = pool.alloc() {
-            retained.push(packet);
-        }
+        let retained: Vec<_> = core::iter::from_fn(|| socket.try_alloc()).collect();
         let mut send = Box::pin(transport.send(remote(), None, None, b"reply"));
         assert_eq!(
             poll(send.as_mut()),
@@ -647,11 +657,11 @@ mod embassy {
     }
     #[test]
     fn tr_7_embassy_one_buffer_cache_cannot_deadlock_copy_send() {
-        let (stack, _, pool, _, iface) = setup::<1>();
+        let (stack, _, _, iface) = setup::<{ 1 + KEPT }>();
         let socket = socket(stack, iface);
         let transport = EmbassyXarxaTransport::new(&socket, iface, 7).unwrap();
         let mut transport = &transport;
-        let retained = buffer(pool);
+        let retained = reply(socket.try_alloc().unwrap());
         let identity = retained.as_ptr();
         assert_eq!(
             ready(transport.send(remote(), None, None, &retained)),

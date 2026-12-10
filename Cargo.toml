@@ -54,13 +54,13 @@ ccm = { version = "0.6.1", default-features = false, optional = true }
 sha2 = { version = "0.11.1", default-features = false, optional = true }
 hkdf = { version = "0.13.0", default-features = false, optional = true }
 p256 = { version = "0.14.0", default-features = false, features = ["arithmetic", "ecdh"], optional = true }
-lakers = { git = "https://github.com/lake-rs/lakers", rev = "de1bf6bdb562eda7e29db47ec8540e759e68375d", default-features = false, optional = true }
+lakers = { git = "https://github.com/lake-rs/lakers", rev = "cac9ef76424208d35aa423b30c5c7f219ba80314", default-features = false, optional = true }
 # Lakers' public streaming-hash contract uses digest 0.10 (EDH-2).
 digest-legacy = { package = "digest", version = "0.10.7", default-features = false, optional = true }
 embassy-net = { version = "0.9.1", default-features = false, features = ["udp"], optional = true }
-# Keep these sources aligned: both adapters exchange the same owned PacketBuf.
-xarxa = { git = "https://github.com/embassy-rs/xarxa", rev = "8f6f33b131deb9ff3290e0e01079537e1ed7b2ad", default-features = false, features = ["udp", "async", "iface-bind"], optional = true }
-embassy-net-xarxa = { package = "embassy-net", git = "https://github.com/embassy-rs/embassy", rev = "8a940dab0d56a910277b816987e45315ca7979aa", default-features = false, features = ["udp", "iface-bind"], optional = true }
+# Keep these sources aligned: both adapters exchange the same owned `xarxa::Buf`.
+xarxa = { version = "0.15.0", default-features = false, features = ["udp", "async", "iface-bind"], optional = true }
+embassy-net-xarxa = { package = "embassy-net", git = "https://github.com/embassy-rs/embassy", rev = "ebafbf8d60197d70e4bd34d73b24dfb9a7cbff21", default-features = false, features = ["udp", "iface-bind"], optional = true }
 embassy-time = { version = "0.5.1", default-features = false, optional = true }
 log = { version = "0.4.35", default-features = false, optional = true }
 defmt = { version = "1.2.0", optional = true }
@@ -78,7 +78,8 @@ embassy-time = { version = "0.5.1", features = ["std", "generic-queue-8"] }
 
 # The Git network stack and released adapters must share one global time driver.
 [patch."https://github.com/embassy-rs/embassy"]
-embassy-time = { version = "0.5.1" }
+embassy-time = { version = "0.5.2" }
+embassy-time-driver = { version = "0.2.3" }
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -9,12 +9,16 @@
   "embassy-net-driver-0.2.0.txt": "https://raw.githubusercontent.com/embassy-rs/embassy/main/LICENSE-MIT",
   "embassy-sync-0.8.0.txt": "https://raw.githubusercontent.com/embassy-rs/embassy/main/LICENSE-MIT",
   "embassy-time-0.5.1.txt": "https://raw.githubusercontent.com/embassy-rs/embassy/main/LICENSE-MIT",
+  "embassy-time-0.5.2.txt": "https://raw.githubusercontent.com/embassy-rs/embassy/main/LICENSE-MIT",
   "embassy-time-driver-0.2.2.txt": "https://raw.githubusercontent.com/embassy-rs/embassy/main/LICENSE-MIT",
+  "embassy-time-driver-0.2.3.txt": "https://raw.githubusercontent.com/embassy-rs/embassy/main/LICENSE-MIT",
   "embassy-time-queue-utils-0.3.2.txt": "https://raw.githubusercontent.com/embassy-rs/embassy/main/LICENSE-MIT",
   "embedded-nal-async-0.9.0.txt": "https://raw.githubusercontent.com/rust-embedded-community/embedded-nal/master/LICENSE-MIT",
   "hax-lib-0.3.7.txt": "https://raw.githubusercontent.com/hacspec/hax/main/LICENSE",
+  "mutex-traits-1.0.1.txt": "https://raw.githubusercontent.com/tosc-rs/scoped-mutex/main/LICENSE-MIT",
   "riscv-0.16.1.txt": "https://raw.githubusercontent.com/rust-embedded/riscv/master/LICENSE-MIT.md",
   "riscv-rt-0.18.0.txt": "https://raw.githubusercontent.com/rust-embedded/riscv/master/LICENSE-MIT.md",
   "riscv-types-0.1.0.txt": "https://raw.githubusercontent.com/rust-embedded/riscv/master/LICENSE-MIT.md",
-  "void-1.0.2.txt": "https://raw.githubusercontent.com/reem/rust-void/master/LICENSE-MIT"
+  "void-1.0.2.txt": "https://raw.githubusercontent.com/reem/rust-void/master/LICENSE-MIT",
+  "xarxa-driver-0.2.0.txt": "https://raw.githubusercontent.com/embassy-rs/xarxa/main/LICENSE-0BSD.txt"
 }

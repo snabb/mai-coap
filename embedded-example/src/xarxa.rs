@@ -47,8 +47,9 @@ where
     })?;
     let mut transport = XarxaTransport::new(access.clone(), handle, iface, interface_id)
         .map_err(|_| "invalid socket configuration")?;
-    let storage =
-        XarxaStorage::<_, 2>::new(|| access.with_stack(|stack| stack.udp_socket(handle).alloc()));
+    let storage = XarxaStorage::<_, 2>::new(|| {
+        access.with_stack(|stack| stack.udp_socket(handle).alloc_buf())
+    });
     let shared = ServerShared::<1152>::new();
     let mut endpoint = ServerEndpoint::<_, 1152, _>::with_storage(&shared, Unsecured(rng), storage)
         .map_err(|_| "endpoint capacity")?;
@@ -76,7 +77,7 @@ where
 #[cfg(feature = "embassy-xarxa")]
 pub async fn serve_embassy(
     stack: embassy_net_xarxa::Stack<'_>,
-    iface: embassy_net_xarxa::udp::IfaceHandle,
+    iface: embassy_net_xarxa::iface::IfaceHandle,
     interface_id: u32,
     rng: impl rand_core::CryptoRng,
 ) -> Result<(), &'static str> {
