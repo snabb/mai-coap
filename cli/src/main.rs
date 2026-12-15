@@ -44,27 +44,42 @@ fn run(args: &Args) -> Result<u8, Failure> {
         println!("{}\n{}", ccs.display(), key.display());
         return Ok(exit::SUCCESS);
     }
+    if let Some(name) = &args.generate_psk {
+        let (own, peer) =
+            credentials::generate_psk(name, args.kid.as_ref().map(|kid| kid.0.as_slice()))?;
+        println!("{}\n{}", own.display(), peer.display());
+        return Ok(exit::SUCCESS);
+    }
     let body = args.body()?;
     let route = target::route(args)?;
-    let secured = args.identity.is_some();
+    let secured = args.identity.is_some() || args.psk.is_some();
     let plan = run::Plan {
         args,
         route,
         body,
         secured,
     };
-    match (&args.identity, &args.key, &args.peer) {
-        (Some(identity), Some(key), Some(peer)) => {
-            let mut crypto = SoftwareCrypto::new(rand::rng());
+    let mut crypto = SoftwareCrypto::new(rand::rng());
+    let (identity, peer) = match (&args.identity, &args.key, &args.peer, &args.psk) {
+        (Some(identity), Some(key), Some(peer), _) => {
             let (identity, peer) = credentials::load(identity, key, peer, &mut crypto)?;
-            let mut protection = Edhoc::<_>::new(crypto, identity)?;
-            protection.trust(peer)?;
-            // This endpoint only initiates; it has no resources to offer a peer.
-            protection.set_responder_limit(0)?;
-            run::execute(&plan, protection)
+            (Some(identity), peer)
         }
-        _ => run::execute(&plan, Unsecured(rand::rng())),
-    }
+        (_, _, _, Some(own)) => {
+            let peer = args
+                .psk_peer
+                .as_ref()
+                .ok_or_else(|| Failure::local("--psk requires --psk-peer".to_string()))?;
+            // Method 4 needs no static P-256 key.
+            (None, credentials::load_psk(own, peer)?)
+        }
+        _ => return run::execute(&plan, Unsecured(rand::rng())),
+    };
+    let mut protection = Edhoc::<_>::new(crypto, identity)?;
+    protection.trust(peer)?;
+    // This endpoint only initiates; it has no resources to offer a peer.
+    protection.set_responder_limit(0)?;
+    run::execute(&plan, protection)
 }
 
 fn main() -> ExitCode {

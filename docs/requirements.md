@@ -138,6 +138,8 @@ Legend: ✔ required; ◐ SHOULD; ○ MAY or optional feature; ✘ out of scope.
 | RFC 8613 | Appendix C test vectors | ✔ | ✔ | – | Mandatory tests. |
 | RFC 9528 | EDHOC responder and initiator, method 3, cipher suite 2 (through Lakers) | ✔ | ✔ | – | Key establishment without stored state. |
 | RFC 9528 | Other methods and suites | ○ | ○ | – | Allowed where Lakers supports them. The design must not preclude them. |
+| draft-ietf-lake-edhoc-psk-11 | Method 4 with external PSKs, cipher suite 2 (`edhoc-psk`) | ✔ (EDH-14) | ✔ | – | Authentication and OSCORE key secrecy that don't depend on P-256. |
+| draft-ietf-lake-edhoc-psk-11 | Session resumption (rPSK, rKID) | ✘ | ✘ | – | Needs persistent per-peer state. |
 | RFC 9528 | Appendix A.1 OSCORE context from EDHOC; Appendix A.2 EDHOC over CoAP | ✔ | ✔ | transparent | Integration. |
 | RFC 9528 | §6 error messages, including "wrong selected cipher suite" | ✔ | ✔ | – | Suite negotiation and diagnostics. |
 | RFC 9528 | message_4 | ✘ | ✘ | – | The first OSCORE response already confirms the keys. |
@@ -632,7 +634,8 @@ implemented; informative only).
 - **EDH-3** Roles: responder (server side) and initiator (client side). Method 3
   (static DH keys on both sides) and cipher suite 2 (AES-CCM-16-64-128, SHA-256, 8-byte
   MAC, P-256, ES256, AES-CCM-16-64-128, SHA-256) are mandatory. The design MUST NOT
-  rule out other methods and suites that Lakers supports.
+  rule out other methods and suites that Lakers supports. The `edhoc-psk` feature adds
+  method 4 (EDH-14).
 - **EDH-4** Credentials are CWT Claims Sets (RFC 8392) with `cnf` / COSE_Key (RFC 8747,
   RFC 9052/9053).
   - The application supplies its own credential (CCS bytes plus the private key) and the
@@ -640,6 +643,7 @@ implemented; informative only).
     the provider and rejects a mismatched private key. Compact x-only credentials
     compare x; full coordinates compare x and y. Generated CCS helpers explicitly
     select compact-x or full-x/y encoding; caller-supplied bytes remain unchanged.
+    Credentials with duplicate map keys are rejected.
   - Each peer credential carries an application-chosen identifier (OSC-16) and its
     authorisation data (section 12).
   - **Credential bytes are used byte-exact**, because they enter the EDHOC transcript.
@@ -686,8 +690,8 @@ implemented; informative only).
   retries with a supported suite if it has one.
 - **EDH-10** EAD: ignore items that are not critical, and abort on unsupported critical
   items (§3.8). An application hook for EAD MAY be added later. Nothing in the design
-  should preclude it. Reject EAD sequences exceeding the dependency's item bound
-  rather than silently ignoring trailing items.
+  should preclude it. Reject EAD sequences exceeding the dependency's item or length
+  bounds rather than silently ignoring trailing items or failing inside the dependency.
 - **EDH-11** Bounded concurrency:
   - at most HANDSHAKES simultaneous handshakes (PLT-7; default: 4);
   - several responder handshakes MAY share one sender address, including when
@@ -713,6 +717,21 @@ implemented; informative only).
     message_2.
 - **EDH-13** RFC 9529 traces for method 3 and suite 2 pass through the integration
   (with the provider fed deterministic randomness in tests).
+- **EDH-14** Method 4 (draft-ietf-lake-edhoc-psk-11, `edhoc-psk`):
+  - A PSK peer is configured with two distinct CCSs carrying the same 16–32-byte key and
+    the same nonempty `kid`, each with a nonempty text `sub` claim: the local one and
+    the peer's. The initiator's is CRED_I and the responder's is CRED_R. Both are
+    byte-exact and secret.
+  - Each trusted peer has one method. A PSK peer never authenticates through method 3,
+    and a CCS peer never through method 4.
+  - ID_CRED_PSK is sent and accepted by reference only. Several candidate PSKs for one
+    ID_CRED_PSK are rejected as ambiguous.
+  - The local identity is optional; a node without one answers a method-3 message_1
+    with EDHOC error 1.
+  - message_2 carries no MAC. The initiator treats the responder as authenticated only
+    after the first verified OSCORE response, and does not persist keys before that.
+  - Session resumption is deferred.
+  - The draft Appendix B trace passes through the integration.
 
 ## 12. Authorisation policy
 
@@ -1082,12 +1101,12 @@ is a Linux host tool with `std` dependencies, and the library never depends on i
 - **CLI-2** Flags SHOULD match the public documentation of libcoap's `coap-client` for short
   forms and of `aiocoap-client` for long forms, where they don't conflict. Behavior comes
   from the RFCs, not from those tools.
-- **CLI-3** Security: EDHOC method 3, cipher suite 2, with the credentials given on the
+- **CLI-3** Security: EDHOC method 3 or 4 (EDH-14), cipher suite 2, with the credentials given on the
   command line and one trusted server. A hostname never selects a credential. With
   credentials given, a request MUST NOT fall back to an unprotected exchange. The responder
   role is disabled. A private key comes only from a COSE_Key file
   ([RFC 9052 section 7](https://www.rfc-editor.org/rfc/rfc9052.html#section-7)), and one
-  accessible by other users is refused.
+  accessible by other users is refused, as is a PSK credential file.
 - **CLI-4** URIs MUST have a scheme. A scheme without a transport here (`coaps`, `coap+tcp`,
   `coaps+tcp`, `coap+ws`, `coaps+ws`) is an error that names the missing transport, and
   never falls back to `coap`.
@@ -1111,7 +1130,8 @@ is a Linux host tool with `std` dependencies, and the library never depends on i
   requirement ID.
 - **TST-2** Codec property tests: random valid messages round-trip byte-exactly, and
   random byte strings never panic.
-- **TST-3** Byte-exact vectors: RFC 8613 Appendix C (OSC-19), RFC 9529 (EDH-13), and
+- **TST-3** Byte-exact vectors: RFC 8613 Appendix C (OSC-19), RFC 9529 (EDH-13),
+  draft-ietf-lake-edhoc-psk-11 Appendix B (EDH-14), and
   the message examples in RFC 7252 and RFC 7959.
 - **TST-4** A simulated transport for host tests: loss, duplication, reordering, delay
   and ICMP errors, driven by a controllable clock. Use it for retransmission timing,

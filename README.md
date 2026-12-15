@@ -14,6 +14,7 @@ stack, and it never spawns tasks.
 | Observe, including protected observations | `observe` |
 | `/.well-known/core` discovery and link format; multicast discovery | `discovery`, `link-format`; `multicast` |
 | End-to-end security: OSCORE keyed by EDHOC (method 3, cipher suite 2, raw public keys) | `oscore`, `edhoc`, `software-crypto` |
+| EDHOC with pre-shared keys (method 4, draft-ietf-lake-edhoc-psk-11) | `edhoc-psk` |
 | Forward proxy with opaque OSCORE forwarding and default-deny destinations | `proxy` |
 
 Default features are empty. See the [full feature
@@ -155,7 +156,7 @@ std,server,client,block1,observe,proxy,edhoc,software-crypto,discovery,multicast
   [known conformance gaps](docs/conformance.md#known-conformance-gaps).
 - **Not supported:**
   - DTLS and `coaps://`; CoAP over TCP or WebSockets
-  - other EDHOC methods or cipher suites; X.509 credentials
+  - EDHOC methods 0–2, other cipher suites and PSK session resumption; X.509 credentials
   - Group OSCORE, protected multicast and multicast application commands
   - ACE and AIF authorization
   - caching or reverse proxies, CoAP-to-HTTP translation

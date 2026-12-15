@@ -14,7 +14,7 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-FEATURES = "server,block,oscore"
+FEATURES = "server,block,oscore,edhoc-psk"
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 PROOF = re.compile(
     r"#\[kani::proof\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?fn\s+(\w+)"

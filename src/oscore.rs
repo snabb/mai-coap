@@ -19,6 +19,33 @@ pub(crate) const fn assert_context_capacity<const N: usize>() {
 
 #[cfg(any(feature = "server", feature = "client"))]
 pub(crate) mod endpoint;
+
+#[cfg(any(feature = "server", feature = "client", feature = "edhoc"))]
+/// Removes `index`, dropping the entry in its slot: `swap_remove` and `retain` move
+/// entries and leave their bytes past the end, where `Drop` wipes never reach.
+pub(crate) fn remove_wiped<T, const N: usize>(entries: &mut heapless::Vec<T, N>, index: usize) {
+    if let Some(last) = entries.len().checked_sub(1)
+        && index <= last
+    {
+        entries.swap(index, last);
+        entries.truncate(last);
+    }
+}
+#[cfg(any(feature = "server", feature = "client", feature = "edhoc"))]
+/// `retain` through [`remove_wiped`]; does not preserve order.
+pub(crate) fn retain_wiped<T, const N: usize>(
+    entries: &mut heapless::Vec<T, N>,
+    mut keep: impl FnMut(&T) -> bool,
+) {
+    let mut index = 0;
+    while let Some(entry) = entries.get(index) {
+        if keep(entry) {
+            index += 1;
+        } else {
+            remove_wiped(entries, index);
+        }
+    }
+}
 #[cfg(any(feature = "server", feature = "client"))]
 pub use endpoint::{Binding, Oscore};
 

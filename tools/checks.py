@@ -8,7 +8,8 @@ import subprocess
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 FULL = (
-    "server,client,block,block1,observe,proxy,edhoc,software-crypto,multicast,discovery"
+    "server,client,block,block1,observe,proxy,edhoc,edhoc-psk,software-crypto,"
+    "multicast,discovery"
 )
 LEGACY_EMBASSY = "embassy-net-ipv4,embassy-net-ipv6,embassy-net/medium-ip"
 XARXA = "xarxa-ipv4,xarxa-ipv6,xarxa/medium-ip"
@@ -48,6 +49,7 @@ PROFILES = [
     "link-format",
     "oscore",
     "edhoc",
+    "edhoc-psk",
     "software-crypto",
     "multicast",
     "discovery",

@@ -46,6 +46,9 @@ encodings. Pre-shared contexts are test fixtures. Follow-up work is in the
   no cipher between operations, so that gains nothing and costs about 3 KiB of flash on
   Cortex-M4 and 504 bytes of OSCORE stack on M4 and M33. The exact requirement also
   holds application lockfiles at 0.9.3.
+- **EDHOC-PSK:** `edhoc-psk` follows draft-ietf-lake-edhoc-psk-11 with its suggested
+  method number 4, which IANA hasn't assigned. A later draft or the RFC may change the
+  wire format; revalidate against its vectors before relying on it.
 - **Logging:** features are mutually exclusive, and dependency logging stays disabled.
 - **Git network adapters:** xarxa-backed Embassy remains pinned to a Git revision that
   uses released xarxa 0.15, until Embassy publishes it. The existing patch makes the
@@ -434,8 +437,23 @@ behind one next hop.
   distributed sources.
 - **Credentials.** `CredentialStore` supports nonblocking lookup, and `TrustedPeers<N>`
   is the bounded implementation. Incoming duplicate ID_CRED matches are rejected.
+  Credentials with duplicate claims, `cnf` members or COSE_Key labels are refused
+  (RFC 8949 §5.6), since Lakers keeps the last value. Keys compare as decoded values,
+  so one key in two integer encodings is a duplicate; keys other than integers and
+  strings are refused. Each of those maps may hold up to 16 keys.
   Updates affect later authentication, and established epochs aren't automatically
   revoked.
+- **PSK peers (EDH-14).** A PSK peer keeps its local and remote CCS in one 192-byte
+  credential buffer, wiped on drop, so the store's size doesn't change. Registration
+  requires one valid UTF-8 `sub` per CCS, different in the two (claim order doesn't
+  make a pair distinct), and a nonempty `kid`. Responders keep
+  no PSK material between message_2 and message_3. Lakers fixes CRED_R when it prepares
+  message_2, before message_3 names ID_CRED_PSK, so the responder parses message_3
+  twice: the first pass, with a constant placeholder CRED_R, only captures ID_CRED_PSK
+  (Lakers checks the reference form before calling the resolver and running the AEAD);
+  the second runs with the selected peer's CRED_R and verifies. This costs one extra
+  KEYSTREAM_3A derivation. Lakers' `BufferPsk` has no zeroizing access, so wiping Lakers
+  states overwrites the key field by assignment, which the compiler may elide.
 - **Minimal CCS.** [Fixtures](../tests/fixtures/README.md) use RFC test keys with an
   empty responder kid and a single-byte initiator kid. `tools/interop-aiocoap.py
   --profile minimal-ccs` checks them against aiocoap in both directions, which doesn't
@@ -599,6 +617,10 @@ Where requirement wording needed an RFC-based interpretation.
   plaintext buffers, returned PRKs and abandoned hash input on success and error. The
   wrapper can't wipe private transition temporaries or EAD storage inside Lakers through
   its public API, so this doesn't guarantee every dependency-created copy is erased.
+  Handshake sessions, trusted peers and OSCORE contexts leave their tables by being
+  copied out, wiped in place, and dropped in their own slot, so no copy remains past
+  the table's length.
+  Rust moves may still leave copies on the stack.
 - **OBS-7:** protected observation requests use outer FETCH; notifications use outer
   2.05 (RFC 8613 section 4.1.3.5).
 - **Request authority** (no requirement ID): `Client::request` decomposes absolute URIs per
@@ -705,6 +727,25 @@ Where requirement wording needed an RFC-based interpretation.
   diagnostic payloads.
 - **TR-2:** multicast replies use a suitable unicast source on the receiving interface,
   keeping the group destination solely for classification.
+- **EDH-14:** the draft lets a responder try several PSKs for one ID_CRED_PSK (§5.3.3).
+  Ambiguous ID_CRED_PSK is rejected instead, like ambiguous ID_CRED (EDH-4). The
+  sequential initiator doesn't request or verify message_4; the first OSCORE response
+  authenticates the responder (§8). Until a response or request from the peer verifies
+  under it, the initiator's context is unconfirmed. An unconfirmed context is evicted
+  before confirmed ones, but not while the combined request or a sequential handshake
+  awaiting the acknowledgement of message_3 holds it; until those end or time out, they
+  can fill the context table, and new handshakes then fail with `Capacity`. Cancelling the
+  request doesn't end a pending sequential handshake; its session times out. The
+  unconfirmed context is removed when the last exchange using it ends, when the peer
+  rejects message_3, or when the sequential session expires, so the next request runs a
+  new handshake. Responses that fail verification are discarded without ending the
+  exchange. The -11 Appendix B.3 KEYSTREAM_3A intermediate doesn't match its stated length
+  or PLAINTEXT_3A XOR CIPHERTEXT_3A; the trace test checks the messages, PRK_exporter and
+  derived OSCORE secrets, which agree. Only suite 2 is offered, so every PSK is used with
+  SHA-256, which the application provisions it for (§9.5); keeping a PSK out of other
+  methods and uses is also the application's responsibility. An unknown ID_CRED_PSK fails
+  before the AEAD runs, so its timing differs from a wrong key (§9.1), though the error is
+  the same. A resumption ID_CRED_PSK is just an unknown reference.
 - **EDH-7:** only sequential message_3 has a C_R prefix. Combined requests carry C_R as
   OSCORE kid and encoded message_3 followed by OSCORE ciphertext (RFC 9668). Outgoing
   true-prefixed message_1 and sequential message_3 use Content-Format 65; message_2,
@@ -722,7 +763,12 @@ Where requirement wording needed an RFC-based interpretation.
   [444](https://github.com/lake-rs/lakers/issues/444) and
   [451](https://github.com/lake-rs/lakers/issues/451). Credential bytes are never
   rewritten. EAD counts are bounded by `lakers::MAX_EAD_ITEMS` in message_1, plaintext_2
-  and plaintext_3, so trailing critical items can't be silently discarded.
+  and plaintext_3, so trailing critical items can't be silently discarded. Lakers encodes
+  the MAC_2/MAC_3 context (C_R, ID_CRED, TH, the verifier's stored CRED and the received
+  EAD) into a 256-byte buffer and the method-4 TH_4 EAD input into a 64-byte one, and
+  panics on overflow. The wrapper computes both lengths first and fails the handshake
+  with EDHOC error 1, before the MAC is verified, when they don't fit, so a peer can't
+  crash an endpoint with large EAD items. Larger EAD needs Lakers' `max_*` features.
 - **EDHOC errors:** invalid combined framing yields bare 4.00. Failed EDHOC processing
   yields an unprotected 4.00 with Content-Format 64 and EDHOC error 1, consumes the
   matching session and installs no context. OSCORE processing keeps its own mapping.
@@ -759,22 +805,33 @@ Host tests and cross-compilation don't establish hardware or live-network behavi
 Tests under emulation are reported separately from target builds. Interop tests use
 peers as black boxes and import no peer protocol code.
 
+**EDHOC-PSK.** The draft Appendix B trace is also Lakers' test vector, so it isn't
+independent evidence. No independent method-4 peer is in the interop suite: aiocoap's
+documentation lists no EDHOC-PSK support. The draft's shepherd write-up reports interop
+between Lakers and a separate C implementation on those vectors.
+
 **Hardware.** Repository checks don't run on physical hardware. QEMU peaks don't establish
 blanket adapter conformance, worst-case stack bounds, production network-pool headroom or
 behavior on hardware.
 
-**Kani** harnesses in `src/{block,codec,endpoint/writer,messaging,oscore,uri}/proofs.rs`
-prove their properties for every input within stated bounds: CoAP datagrams up to 12
-bytes, a single built option of up to 4 bytes, OSCORE option values up to 20 bytes,
-representations up to 4096 bytes, and escaped paths up to 5 bytes. Loop-free harnesses
-(option extensions, Block option values and capping, replay window, sequence
-reservation) cover all inputs. Kani models a 64-bit host `usize`, so 16- and 32-bit
-overflow paths aren't covered. Async drivers, shared state and crypto providers are
-outside the harnesses. The response cleanup harness executes the slice fill with
-a memory-preserving model of the `zeroize` optimization barrier. The proof covers
-the bytes erased and preserved. Resistance to dead-store elimination depends on
-the production barrier. `tools/kani.py` fails on an unsatisfied `kani::cover!`, which
-Kani itself reports without failing. Known gaps are in the
+**Kani** harnesses in
+`src/{block,codec,edhoc/validation,endpoint/writer,messaging,oscore,uri}/proofs.rs` prove
+their properties for every input within stated bounds: CoAP datagrams up to 12 bytes, a
+single built option of up to 4 bytes, OSCORE option values up to 20 bytes, representations
+up to 4096 bytes, escaped paths up to 5 bytes, and credential maps with two integer or
+text keys in preferred or one-byte-argument form. Loop-free harnesses (option extensions,
+Block option values and capping, replay window, sequence reservation, PSK credential CBOR
+heads) cover all inputs. PSK credential encoding as a whole is not a harness: symbolic
+lengths copied into Lakers' 192-byte buffer exhaust CBMC's memory, and symbolic execution
+of Lakers' CCS parser did not finish in four minutes even with concrete input. A unit test
+instead parses the encoding back through Lakers at every kid and key length, which covers
+every path because the encoder branches only on lengths. Kani models a 64-bit host
+`usize`, so 16- and 32-bit overflow paths aren't covered. Async drivers, shared state and
+crypto providers are outside the harnesses. The response cleanup harness executes the
+slice fill with a memory-preserving model of the `zeroize` optimization barrier. The proof
+covers the bytes erased and preserved. Resistance to dead-store elimination depends on the
+production barrier. `tools/kani.py` fails on an unsatisfied `kani::cover!`, which Kani
+itself reports without failing. Known gaps are in the
 [roadmap](todo.md#proof-and-fuzz-oracle-gaps).
 
 ## Requirement matrix
@@ -801,6 +858,7 @@ supplement the explicit boundary cases. Paths below are relative to the reposito
 | OSC-7–14 | Reserved sender sequence numbers, replay window, request binding, retained exact response bytes | OSCORE unit tests, protected lossy proxy simulation, parser fuzzing, plaintext protect/unprotect fuzz oracle with tamper and replay checks; Kani replay-window and sequence-reservation proofs |
 | OSC-15–18 | LRU volatile epochs, exchange/observer/upload leases, application PeerId, one recovery per request, zeroizing secrets | `tests/resource_bounds.rs` unauthenticated error handling; `tests/block.rs` context-retention test; repeated reboot/re-registration simulation; EDHOC/OSCORE unit tests |
 | EDH-1–8, EDH-13 | Pinned Lakers public API, one provider bridge, exact CCS, both ID_CRED forms, sequential and combined transport | RFC 9529 byte-exact unit trace, by-value credentials, connection-ID boundary tests, independent aiocoap both directions and hostname/literal addressing |
+| EDH-14 | `edhoc-psk`: per-peer method, PSK credential pair, two-pass responder credential selection, optional identity | Draft -11 Appendix B byte-exact trace through both roles and OSCORE derivation; registration, method separation, wrong-key, tamper, provider-fault and wipe unit tests; credential round trip at every length and a Kani CBOR-head proof; `tests/psk_edhoc.rs` endpoint flows; `edhoc` fuzz target PSK oracle; CLI and example smoke runs; M0 initiator start and two-role QEMU fixture; no independent interop |
 | EDH-9–12 | Error/suite responses, bounded EAD/framing, expiring sessions, fallible provider bridge and cleanup guards | EDHOC unit tests including both responder completion APIs, provider-call fault injection, responder completion fuzzing, independent sequential/combined exchanges |
 | AUT-1–6 | Authenticated request state and policy before resource dispatch; filtered discovery | Endpoint policy tests, discovery tests, independent protected-only server tests |
 | DSC-1–3 | `link_format`, grammar-correct quoted/bare attributes, generated Block2 discovery with policy filtering and query filters | `tests/discovery.rs`, `tests/link_format.rs`, multicast tests, link-format write/parse round-trip fuzz oracle |
@@ -812,7 +870,7 @@ supplement the explicit boundary cases. Paths below are relative to the reposito
 | DOS-1–3 | Bounded per-IP/aggregate response budgets, EDHOC admission, default unprotected Block2 cap of SZX 2 (64 bytes), explicit override up to SZX 6 where datagram capacity permits | Rate-limit and multicast tests, independent lazy-refill admission model and negative mutation check, block-size interop, bounded table admission |
 | API-1–10 | Public unsealed layers, bounded handle/driver/work queue, typed errors, counters and event-only optional logs | Examples, strict rustdoc, feature isolation and integration tests; `tests/driver_wait.rs` covers application-only wakes and earlier deadlines; `tests/upload_worker.rs` verifies continued service after reply failures |
 | CLI-1–9 | `cli/`: flags, URI routing, sink, deregistration, credential handling and exit codes over the public API | `cli/tests/cli.rs` runs the binary against library servers, including a scripted deregistration peer; `cli/tests/libcoap.rs`; `tools/interop-aiocoap.py --cli`; unit tests in `cli/src`. The link-local test needs an interface with a link-local address and is skipped without one; it talks to that address on the same host, not across a link. These don't count as independent evidence for the library's own behavior beyond the two peers |
-| TST-1–4 | Unit/property/vector tests and controllable fault transport | `cargo test --features std,server,client,block,block1,observe,proxy,edhoc,software-crypto,multicast,discovery` |
+| TST-1–4 | Unit/property/vector tests and controllable fault transport | `cargo test --features std,server,client,block,block1,observe,proxy,edhoc,edhoc-psk,software-crypto,multicast,discovery` |
 | TST-5 | Nine cargo-fuzz targets, reproducible seeds, buffered and streaming Block1 sequences, block-wise client exchanges against arbitrary responses | `tools/fuzz-smoke.py`; bounded smoke duration is not exhaustive fuzz coverage |
 | TST-6 | Black-box libcoap and aiocoap, no peer implementation code imported | `tests/interop.rs`, `tools/interop-aiocoap.py` |
 | TST-7 | Host/target profile matrix, emulated runtime tests, linked M4 workload sizes and symbol reports | `.github/workflows/ci.yml`, `tools/target-runtime.py`, `tools/firmware-size.py` |

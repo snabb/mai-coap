@@ -99,9 +99,9 @@ jobs:
       - name: Clippy feature matrix, strict rustdoc and host tests
         run: python3 tools/checks.py --docs --test
       - name: Check std without the Linux host adapter
-        run: cargo check --locked --lib --target x86_64-pc-windows-msvc --features std,server,client,block,block1,observe,proxy,edhoc,software-crypto,multicast,discovery
+        run: cargo check --locked --lib --target x86_64-pc-windows-msvc --features std,server,client,block,block1,observe,proxy,edhoc,edhoc-psk,software-crypto,multicast,discovery
       - name: Check internal fuzz and target hooks
-        run: cargo check --locked --lib --features _test-support,server,client,block,block1,observe,proxy,edhoc,software-crypto,multicast,discovery
+        run: cargo check --locked --lib --features _test-support,server,client,block,block1,observe,proxy,edhoc,edhoc-psk,software-crypto,multicast,discovery
       - name: Verify dependency notices
         run: |
           python3 tools/test-notices.py
@@ -110,7 +110,7 @@ jobs:
         run: git diff --exit-code
 
       - name: Build host examples
-        run: cargo build --locked --examples --features std,server,client,block,block1,observe,proxy,edhoc,software-crypto,multicast,discovery
+        run: cargo build --locked --examples --features std,server,client,block,block1,observe,proxy,edhoc,edhoc-psk,software-crypto,multicast,discovery
       - name: Exercise example commands
         run: |
           python3 tools/example-smoke.py
@@ -125,7 +125,7 @@ jobs:
           uv run --with 'aiocoap[oscore]==0.4.17' tools/interop-aiocoap.py --cli
       - name: Independent native and Embassy xarxa interoperability over the loopback test link
         run: |
-          cargo build --locked --example secured-server --features std,server,client,block,block1,observe,proxy,edhoc,software-crypto,multicast,discovery,xarxa-ipv4,xarxa/medium-ip,embassy-net-xarxa-ipv4,embassy-net-xarxa/medium-ip
+          cargo build --locked --example secured-server --features std,server,client,block,block1,observe,proxy,edhoc,edhoc-psk,software-crypto,multicast,discovery,xarxa-ipv4,xarxa/medium-ip,embassy-net-xarxa-ipv4,embassy-net-xarxa/medium-ip
           uv run --with 'aiocoap[oscore]==0.4.17' tools/interop-aiocoap.py --xarxa native
           uv run --with 'aiocoap[oscore]==0.4.17' tools/interop-aiocoap.py --xarxa embassy
 

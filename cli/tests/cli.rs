@@ -906,7 +906,7 @@ fn secured_server(own: (&Path, &Path), peer: &Path) -> SocketAddr {
             let mut crypto = SoftwareCrypto::new(rand::rng());
             let identity =
                 Identity::new(&own_ccs, own_key[8..].try_into().unwrap(), &mut crypto).unwrap();
-            let mut protection = Edhoc::<_>::new(crypto, identity).unwrap();
+            let mut protection = Edhoc::<_>::new(crypto, Some(identity)).unwrap();
             protection
                 .trust(TrustedPeer::new(PeerId(1), &peer_ccs).unwrap())
                 .unwrap();
@@ -983,6 +983,60 @@ fn security_failures_exit_4_and_never_fall_back_to_plaintext() {
     let output = run(&[&flags[..], &["-B", "30", &uri(plain, "/hello")]].concat());
     assert_ne!(output.status.code(), Some(0), "{}", stderr(&output));
     assert!(!output.stdout.starts_with(b"world"));
+}
+
+fn psk_server(own: &Path, peer: &Path) -> SocketAddr {
+    let (own, peer) = (fs::read(own).unwrap(), fs::read(peer).unwrap());
+    spawn_server(
+        move || {
+            let mut protection = Edhoc::<_>::new(SoftwareCrypto::new(rand::rng()), None).unwrap();
+            protection
+                .trust(TrustedPeer::psk(PeerId(1), &own, &peer).unwrap())
+                .unwrap();
+            protection
+        },
+        ProtectedOnly,
+    )
+}
+
+#[test]
+fn psk_secures_requests_and_refuses_a_different_key() {
+    let directory = Directory::new("psk");
+    let path = directory.file("pair");
+    let output = run(&["--generate-psk", path.to_str().unwrap(), "--kid", "0a0b"]);
+    assert_code(&output, 0);
+    let (own, peer) = (directory.file("pair.ccs"), directory.file("pair.peer.ccs"));
+    // The server holds the same pair with own and peer exchanged.
+    let address = psk_server(&peer, &own);
+    let hello = uri(address, "/hello");
+    let flags = [
+        "--psk",
+        own.to_str().unwrap(),
+        "--psk-peer",
+        peer.to_str().unwrap(),
+    ];
+    for mode in [&[][..], &["--sequential-edhoc"]] {
+        let output = run(&[&flags[..], mode, &[&hello]].concat());
+        assert_code(&output, 0);
+        assert_eq!(output.stdout, b"world");
+    }
+    // Another pair with the same kid holds a different key.
+    let other = directory.file("other");
+    let output = run(&["--generate-psk", other.to_str().unwrap(), "--kid", "0a0b"]);
+    assert_code(&output, 0);
+    let (other_own, other_peer) = (
+        directory.file("other.ccs"),
+        directory.file("other.peer.ccs"),
+    );
+    let flags = [
+        "--psk",
+        other_own.to_str().unwrap(),
+        "--psk-peer",
+        other_peer.to_str().unwrap(),
+    ];
+    let output = run(&[&flags[..], &["-B", "30", &hello]].concat());
+    assert_ne!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(output.stdout.is_empty());
 }
 
 /// The client has no resources to offer, so it must not complete handshakes for others.

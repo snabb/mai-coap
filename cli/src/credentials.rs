@@ -2,12 +2,12 @@
 use crate::exit::Failure;
 use mai_coap::{
     crypto::SoftwareCrypto,
-    edhoc::{CcsEncoding, Identity, TrustedPeer},
+    edhoc::{CcsEncoding, Identity, TrustedPeer, psk_credential},
     security::{CryptoProvider, PeerId},
 };
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
@@ -21,17 +21,39 @@ pub const SERVER: PeerId = PeerId(1);
 const COSE_KEY_HEADER: [u8; 8] = [0xa3, 0x01, 0x02, 0x20, 0x01, 0x23, 0x58, 0x20];
 const COSE_KEY_LEN: usize = COSE_KEY_HEADER.len() + 32;
 
+/// Longer than any accepted key or PSK credential (a PSK pair is at most 192 bytes).
+const SECRET_FILE_MAX: usize = 256;
+
 fn read(path: &Path) -> Result<Vec<u8>, Failure> {
     fs::read(path).map_err(|e| Failure::local(format!("{}: {e}", path.display())))
 }
 
+/// Reads a file holding key material, refusing one that other users can access. The
+/// permissions are checked on the opened file, so a replaced path can't bypass them.
+fn read_secret(path: &Path, what: &str) -> Result<Zeroizing<Vec<u8>>, Failure> {
+    let context = |e: &dyn std::fmt::Display| Failure::local(format!("{}: {e}", path.display()));
+    let file = fs::File::open(path).map_err(|e| context(&e))?;
+    let metadata = file.metadata().map_err(|e| context(&e))?;
+    if metadata.mode() & 0o077 != 0 {
+        return Err(context(&format!("{what} is accessible by other users")));
+    }
+    // Bounded and sized up front so reading doesn't leave unwiped copies in
+    // reallocated buffers.
+    let mut bytes = Zeroizing::new(Vec::with_capacity(SECRET_FILE_MAX + 1));
+    file.take(SECRET_FILE_MAX as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| context(&e))?;
+    if bytes.len() > SECRET_FILE_MAX {
+        return Err(context(&format!(
+            "{what} is longer than {SECRET_FILE_MAX} bytes"
+        )));
+    }
+    Ok(bytes)
+}
+
 fn read_private_key(path: &Path) -> Result<[u8; 32], Failure> {
     let context = |e: &dyn std::fmt::Display| Failure::local(format!("{}: {e}", path.display()));
-    let metadata = fs::metadata(path).map_err(|e| context(&e))?;
-    if metadata.mode() & 0o077 != 0 {
-        return Err(context(&"private key is accessible by other users"));
-    }
-    let file = Zeroizing::new(fs::read(path).map_err(|e| context(&e))?);
+    let file = read_secret(path, "private key")?;
     file.strip_prefix(&COSE_KEY_HEADER)
         .and_then(|d| d.try_into().ok())
         .ok_or_else(|| context(&"not a P-256 COSE_Key of the form {1: 2, -1: 1, -4: d}"))
@@ -54,6 +76,45 @@ pub fn load(
     let peer = TrustedPeer::new(SERVER, &read(peer)?)
         .map_err(|e| Failure::local(format!("{}: not a valid CCS: {e}", peer.display())))?;
     Ok((identity, peer))
+}
+
+/// Loads this client's and the server's PSK credentials, which carry the same key.
+pub fn load_psk(own: &Path, peer: &Path) -> Result<TrustedPeer, Failure> {
+    let own_bytes = read_secret(own, "pre-shared key")?;
+    let peer_bytes = read_secret(peer, "pre-shared key")?;
+    TrustedPeer::psk(SERVER, &own_bytes, &peer_bytes).map_err(|e| {
+        Failure::local(format!(
+            "{} and {}: not a PSK credential pair with the same key and kid: {e}",
+            own.display(),
+            peer.display()
+        ))
+    })
+}
+
+/// Writes `NAME.ccs` (this client's) and `NAME.peer.ccs` (the server's) with a new 32-byte
+/// key, refusing to replace either. Returns their paths.
+pub fn generate_psk(name: &Path, kid: Option<&[u8]>) -> Result<(PathBuf, PathBuf), Failure> {
+    let own_path = with_extension(name, "ccs");
+    let peer_path = with_extension(name, "peer.ccs");
+    if let Some(existing) = [&own_path, &peer_path].into_iter().find(|p| p.exists()) {
+        return Err(Failure::local(format!(
+            "{}: already exists",
+            existing.display()
+        )));
+    }
+    let mut psk = Zeroizing::new([0; 32]);
+    SoftwareCrypto::new(rand::rng()).random(&mut psk[..]);
+    let random_kid: [u8; 4] = rand::random();
+    let kid = kid.unwrap_or(&random_kid);
+    // Distinct subjects keep CRED_I and CRED_R distinct, as the draft requires.
+    let mut own = Zeroizing::new([0; 192]);
+    let mut peer = Zeroizing::new([0; 192]);
+    let own_length = psk_credential("client", kid, &psk[..], &mut own[..])?;
+    let peer_length = psk_credential("server", kid, &psk[..], &mut peer[..])?;
+    // The server's copy goes first, so a failure can't leave an unusable own credential.
+    write_new(&peer_path, 0o600, &peer[..peer_length])?;
+    write_new(&own_path, 0o600, &own[..own_length])?;
+    Ok((own_path, peer_path))
 }
 
 fn with_extension(name: &Path, extension: &str) -> PathBuf {
@@ -189,11 +250,52 @@ mod tests {
         let error = load(&ccs, &short, &other_ccs, &mut crypto()).unwrap_err();
         assert!(error.message.contains("COSE_Key"), "{}", error.message);
 
+        let long = directory.0.join("long.cosekey");
+        write_new(&long, 0o600, &[0; SECRET_FILE_MAX + 1]).unwrap();
+        let error = load(&ccs, &long, &other_ccs, &mut crypto()).unwrap_err();
+        assert!(error.message.contains("longer than"), "{}", error.message);
+
         let error = load(&ccs, &other_key, &other_ccs, &mut crypto()).unwrap_err();
         assert!(error.message.contains("matching"), "{}", error.message);
 
         let error = load(&ccs, &key, &short, &mut crypto()).unwrap_err();
         assert!(error.message.contains("valid CCS"), "{}", error.message);
+    }
+
+    #[test]
+    fn generated_psk_pair_loads_and_is_private() {
+        let directory = TempDirectory::new("psk");
+        let (own, peer) = generate_psk(&directory.0.join("own"), Some(&[7])).unwrap();
+        assert_eq!(peer.file_name().unwrap(), "own.peer.ccs");
+        for path in [&own, &peer] {
+            assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o600);
+        }
+        let trusted = load_psk(&own, &peer).unwrap();
+        assert_eq!(trusted.method(), mai_coap::edhoc::Method::Psk);
+        assert_eq!(trusted.id, SERVER);
+        // The server registers the same files with own and peer exchanged.
+        load_psk(&peer, &own).unwrap();
+        assert!(
+            generate_psk(&directory.0.join("own"), None)
+                .unwrap_err()
+                .message
+                .contains("exists")
+        );
+
+        fs::set_permissions(&peer, fs::Permissions::from_mode(0o644)).unwrap();
+        let error = load_psk(&own, &peer).unwrap_err();
+        assert!(error.message.contains("other users"), "{}", error.message);
+        fs::set_permissions(&peer, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let (other, _) = generate_psk(&directory.0.join("other"), Some(&[7])).unwrap();
+        let error = load_psk(&own, &other).unwrap_err();
+        assert!(error.message.contains("same key"), "{}", error.message);
+        let error = load_psk(&own, &own).unwrap_err();
+        assert!(
+            error.message.contains("PSK credential pair"),
+            "{}",
+            error.message
+        );
     }
 
     /// RFC 9052 section 7.1 and RFC 9053 section 7.1.1: kty 1 is EC2 (2), crv -1 is P-256 (1),

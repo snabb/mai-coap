@@ -51,6 +51,8 @@ fn main() -> ! {
     oscore();
     #[cfg(feature = "edhoc")]
     edhoc();
+    #[cfg(feature = "edhoc-psk")]
+    edhoc_psk();
     semihosting::println!("mai-coap target runtime: PASS");
     semihosting::process::exit(0)
 }
@@ -679,8 +681,13 @@ fn oscore() {
 #[inline(never)]
 fn edhoc() {
     let mut crypto = mai_coap::crypto::SoftwareCrypto::new(TestRng(3));
-    let (initiator, message) =
-        mai_coap::edhoc::Initiator::start::<64>(&mut crypto, &[1], &[2]).unwrap();
+    let (initiator, message) = mai_coap::edhoc::Initiator::start::<64>(
+        &mut crypto,
+        mai_coap::edhoc::Method::StaticDh,
+        &[1],
+        &[2],
+    )
+    .unwrap();
     assert_eq!(initiator.connection_id(), &[1]);
     assert!(message.as_slice().starts_with(&[3, 2, 0x58, 0x20]));
 }
@@ -722,19 +729,44 @@ fn edhoc() {
         TrustedPeer::new(PeerId(2), include_bytes!("../../tests/fixtures/r.ccs")).unwrap();
     let mut crypto = SoftwareCrypto::new(TestRng(3));
     let mut responder_crypto = SoftwareCrypto::new(TestRng(4));
-    let (initiator, m1) = Initiator::start::<256>(&mut crypto, &[1], &[2]).unwrap();
+    let (initiator, m1) =
+        Initiator::start::<256>(&mut crypto, mai_coap::edhoc::Method::StaticDh, &[1], &[2])
+            .unwrap();
     assert_eq!(initiator.connection_id(), &[1]);
     assert!(m1.as_slice().starts_with(&[3, 2, 0x58, 0x20]));
-    let (responder, m2) =
-        Responder::start::<256>(&mut responder_crypto, &own_r, &[2], m1.as_slice(), false).unwrap();
+    let (responder, m2) = Responder::start::<256>(
+        &mut responder_crypto,
+        Some(&own_r),
+        &[2],
+        m1.as_slice(),
+        false,
+    )
+    .unwrap();
     let (m3, initiator_keys) = initiator
-        .finish::<256>(&mut crypto, &own_i, &trust_r, m2.as_slice(), false)
+        .finish::<256>(&mut crypto, Some(&own_i), &trust_r, m2.as_slice(), false)
         .unwrap();
     let responder_keys = responder
         .finish(&mut responder_crypto, &[trust_i], m3.as_slice())
         .unwrap();
-    let mut client = initiator_keys.into_context(&mut crypto).unwrap();
-    let mut server = responder_keys.into_context(&mut responder_crypto).unwrap();
+    round_trip(
+        initiator_keys,
+        responder_keys,
+        &mut crypto,
+        &mut responder_crypto,
+    );
+    assert!(mai_coap::__test_support::combined_message_3_length(&[0x58, 0x12, 0]).is_err());
+}
+
+// Both epochs agree: a request protected by the initiator verifies at the responder.
+#[cfg(all(feature = "edhoc", not(small_ram)))]
+fn round_trip(
+    initiator_keys: mai_coap::edhoc::KeyMaterial,
+    responder_keys: mai_coap::edhoc::KeyMaterial,
+    crypto: &mut mai_coap::crypto::SoftwareCrypto<TestRng>,
+    responder_crypto: &mut mai_coap::crypto::SoftwareCrypto<TestRng>,
+) {
+    let mut client = initiator_keys.into_context(crypto).unwrap();
+    let mut server = responder_keys.into_context(responder_crypto).unwrap();
     let mut plain = [0; 128];
     let mut wire = [0; 128];
     let mut decoded = [0; 128];
@@ -743,21 +775,63 @@ fn edhoc() {
         .finish(&[])
         .unwrap();
     let (used, _) = client
-        .protect_request::<128>(
-            &mut crypto,
-            MessageView::parse(&plain[..n]).unwrap(),
-            &mut wire,
-        )
+        .protect_request::<128>(crypto, MessageView::parse(&plain[..n]).unwrap(), &mut wire)
         .unwrap();
     let (used, _) = server
         .unprotect_request::<128>(
-            &mut responder_crypto,
+            responder_crypto,
             MessageView::parse(&wire[..used]).unwrap(),
             &mut decoded,
         )
         .unwrap();
     assert_eq!(&plain[..n], &decoded[..used]);
-    assert!(mai_coap::__test_support::combined_message_3_length(&[0x58, 0x12, 0]).is_err());
+}
+
+#[cfg(all(feature = "edhoc-psk", small_ram))]
+#[inline(never)]
+fn edhoc_psk() {
+    let mut crypto = mai_coap::crypto::SoftwareCrypto::new(TestRng(6));
+    let (_, message) = mai_coap::edhoc::Initiator::start::<64>(
+        &mut crypto,
+        mai_coap::edhoc::Method::Psk,
+        &[1],
+        &[2],
+    )
+    .unwrap();
+    assert!(message.as_slice().starts_with(&[4, 2, 0x58, 0x20]));
+}
+
+// Method 4 needs no static key: both roles run without an identity.
+#[cfg(all(feature = "edhoc-psk", not(small_ram)))]
+#[inline(never)]
+fn edhoc_psk() {
+    use mai_coap::{
+        crypto::SoftwareCrypto,
+        edhoc::{Initiator, Method, Responder, TrustedPeer},
+        security::PeerId,
+    };
+    let psk = [0x3c; 32];
+    let expected_r = TrustedPeer::from_psk(PeerId(2), &[7], &psk, "i", "r").unwrap();
+    let trust_i = TrustedPeer::from_psk(PeerId(1), &[7], &psk, "r", "i").unwrap();
+    let mut crypto = SoftwareCrypto::new(TestRng(6));
+    let mut responder_crypto = SoftwareCrypto::new(TestRng(7));
+    let (initiator, m1) = Initiator::start::<256>(&mut crypto, Method::Psk, &[1], &[2]).unwrap();
+    assert!(m1.as_slice().starts_with(&[4, 2, 0x58, 0x20]));
+    let (responder, m2) =
+        Responder::start::<256>(&mut responder_crypto, None, &[2], m1.as_slice(), false).unwrap();
+    let (m3, initiator_keys) = initiator
+        .finish::<256>(&mut crypto, None, &expected_r, m2.as_slice(), false)
+        .unwrap();
+    let (responder_keys, m4) = responder
+        .finish_with_message_4(&mut responder_crypto, &[trust_i], m3.as_slice())
+        .unwrap();
+    assert!(!m4.as_slice().is_empty());
+    round_trip(
+        initiator_keys,
+        responder_keys,
+        &mut crypto,
+        &mut responder_crypto,
+    );
 }
 #[path = "../../tests/support/outgoing.rs"]
 mod outgoing;

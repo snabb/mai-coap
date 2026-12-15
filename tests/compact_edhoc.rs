@@ -27,7 +27,7 @@ fn protection(seed: u8, credential: &[u8], private: &str, peer: PeerId, trusted:
     peers
         .insert(TrustedPeer::new(peer, trusted).unwrap())
         .unwrap();
-    Compact::with_store(crypto, identity, peers).unwrap()
+    Compact::with_store(crypto, Some(identity), peers).unwrap()
 }
 
 #[test]

@@ -730,7 +730,7 @@ fn edhoc_peer(
     };
     let mut crypto = SoftwareCrypto::new(rand::rng());
     let identity = Identity::new(own, support::hex(private), &mut crypto).unwrap();
-    let mut protection = Edhoc::new(crypto, identity).unwrap();
+    let mut protection = Edhoc::new(crypto, Some(identity)).unwrap();
     protection
         .trust(TrustedPeer::new(PeerId(1), other).unwrap())
         .unwrap();

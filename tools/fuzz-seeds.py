@@ -73,6 +73,34 @@ def main():
     source = (ROOT / "src/edhoc.rs").read_text()
     for name, value in re.findall(r'const (M[123]): &str = "([0-9a-f]+)";', source):
         seed("edhoc", name.lower(), bytes.fromhex(value))
+    for name, value in re.findall(
+        r'const PSK_(M[1234]): &str = "([0-9a-f]+)";', source
+    ):
+        seed("edhoc", "psk-" + name.lower(), bytes.fromhex(value))
+    # draft-ietf-lake-edhoc-psk-11 B.3 key; kids straddle the compact-int boundaries.
+    psk = bytes.fromhex("50930ff462a77a3540cf546325dea214")
+    for kid in [b"", b"\x10", b"\x17", b"\x18", b"\x20", b"\x37", b"\x38", bytes(16)]:
+        for key in [psk, psk + psk, psk[:15], psk + psk + b"\x00"]:
+            seed(
+                "edhoc",
+                f"psk-kid{kid.hex() or '-empty'}-{len(key)}",
+                bytes([len(kid), len(key)]) + kid + key + b"\x01",
+            )
+    # Flags: bit 1 sends ID_CRED_PSK by value; then EAD_3 (head, length) pairs at
+    # Lakers' 64-byte item and TH_4 bounds, and a critical item.
+    for name, flags in {
+        "by-value": [2],
+        "ead-item-64": [0, 1, 61],
+        "ead-item-65": [0, 1, 62],
+        "ead-total-65": [0, 1, 30, 2, 29],
+        "ead-critical": [0, 0x81, 255],
+        "ead-padding": [0, 0, 255, 0, 3],
+    }.items():
+        seed(
+            "edhoc",
+            f"psk-{name}",
+            bytes([1, len(psk)]) + b"\x10" + psk + bytes(flags),
+        )
     for role in ["i", "r"]:
         seed(
             "edhoc",

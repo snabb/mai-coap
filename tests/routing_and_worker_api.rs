@@ -855,12 +855,14 @@ fn api_2_edh_4_two_peers_through_one_proxy_with_empty_and_single_byte_kids() {
     let mut identity_crypto = SoftwareCrypto::new(rand::rng());
     let protection = Edhoc::<_, 4, 2, _>::with_store(
         SoftwareCrypto::new(rand::rng()),
-        Identity::new(
-            initiator,
-            support::hex("fb13adeb6518cee5f88417660841142e830a81fe334380a953406a1305e8706b"),
-            &mut identity_crypto,
-        )
-        .unwrap(),
+        Some(
+            Identity::new(
+                initiator,
+                support::hex("fb13adeb6518cee5f88417660841142e830a81fe334380a953406a1305e8706b"),
+                &mut identity_crypto,
+            )
+            .unwrap(),
+        ),
         trusted,
     )
     .unwrap();
@@ -872,7 +874,7 @@ fn api_2_edh_4_two_peers_through_one_proxy_with_empty_and_single_byte_kids() {
             &mut crypto,
         )
         .unwrap();
-        let mut p = Edhoc::<_, 4, 2>::new(crypto, identity).unwrap();
+        let mut p = Edhoc::<_, 4, 2>::new(crypto, Some(identity)).unwrap();
         p.trust(TrustedPeer::new(PeerId(9), initiator).unwrap())
             .unwrap();
         p

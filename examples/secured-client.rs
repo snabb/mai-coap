@@ -1,4 +1,5 @@
 //! Host EDHOC client. Arguments: remote own.ccs private.raw peer.ccs combined path [payload|observe].
+//! With `psk` in place of private.raw, both credentials are PSK credentials (method 4).
 mod support;
 use mai_coap::{
     codec::{Code, OptionNumber},

@@ -21,6 +21,7 @@ handling, transport and clock traits, and the `CryptoProvider` trait.
 | `proxy` | Forward proxy | `client`, `server` |
 | `oscore` | OSCORE protection | |
 | `edhoc` | EDHOC through Lakers (Git dependency) | `oscore` |
+| `edhoc-psk` | EDHOC method 4 with pre-shared keys (draft-ietf-lake-edhoc-psk-11) | `edhoc` |
 | `software-crypto` | `crypto::SoftwareCrypto`, the RustCrypto provider | `oscore` |
 | `shared-counters` | Counter snapshots readable while the driver runs | |
 | `std` | Linux UDP transport and host clock; a `critical-section` implementation | |

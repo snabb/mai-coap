@@ -14,11 +14,13 @@ use std::path::PathBuf;
     group(ArgGroup::new("body").args(["text", "file", "payload"])),
     group(ArgGroup::new("observing").args(["subscribe", "observe"])),
     group(ArgGroup::new("size").args(["block", "payload_initial_szx"])),
-    group(ArgGroup::new("family").args(["ipv4", "ipv6"]))
+    group(ArgGroup::new("family").args(["ipv4", "ipv6"])),
+    group(ArgGroup::new("edhoc").args(["identity", "psk"])),
+    group(ArgGroup::new("generate").args(["generate_identity", "generate_psk"]))
 )]
 pub struct Args {
     /// coap:// URI to request
-    #[arg(required_unless_present = "generate_identity")]
+    #[arg(required_unless_present = "generate")]
     pub uri: Option<String>,
 
     /// Method name (get, post, put, delete, fetch, patch, ipatch) or number
@@ -119,16 +121,27 @@ pub struct Args {
     /// Trusted credential of the server (CCS file)
     #[arg(long, value_name = "FILE", requires = "identity", requires = "key")]
     pub peer: Option<PathBuf>,
+    /// Own pre-shared-key credential (CCS file with the key, not readable by others)
+    #[arg(long, value_name = "FILE", requires = "psk_peer")]
+    pub psk: Option<PathBuf>,
+    /// The server's credential for the same key (CCS file, not readable by others)
+    #[arg(long, value_name = "FILE", requires = "psk")]
+    pub psk_peer: Option<PathBuf>,
     /// Run EDHOC before the first request instead of combining them
-    #[arg(long, requires = "identity")]
+    #[arg(long, requires = "edhoc")]
     pub sequential_edhoc: bool,
 
     /// Write a new credential to NAME.ccs and private key to NAME.cosekey, then exit
     #[arg(long, value_name = "NAME", conflicts_with = "uri")]
     pub generate_identity: Option<PathBuf>,
-    /// Key identifier for --generate-identity in hexadecimal; default is random
+    /// Write a new pre-shared key as credentials NAME.ccs (own) and NAME.peer.ccs (server's),
+    /// then exit
+    #[arg(long, value_name = "NAME", conflicts_with = "uri")]
+    pub generate_psk: Option<PathBuf>,
+    /// Key identifier for --generate-identity or --generate-psk in hexadecimal; default is
+    /// random
     #[arg(long, value_name = "HEX", conflicts_with = "uri",
-        requires = "generate_identity", value_parser = |v: &str| parse_hex(v).map(Hex))]
+        requires = "generate", value_parser = |v: &str| parse_hex(v).map(Hex))]
     pub kid: Option<Hex>,
 }
 
@@ -407,6 +420,22 @@ mod tests {
             &["--sequential-edhoc", "coap://h"],
             &["--kid", "01", "coap://h"],
             &["--generate-identity", "a", "coap://h"],
+            &["--generate-psk", "a", "coap://h"],
+            &["--generate-psk", "a", "--generate-identity", "b"],
+            &["--psk", "a", "coap://h"],
+            &["--psk-peer", "a", "coap://h"],
+            &[
+                "--psk",
+                "a",
+                "--psk-peer",
+                "b",
+                "--identity",
+                "c",
+                "--key",
+                "d",
+                "--peer",
+                "e",
+            ],
             &["-G", "0", "coap://h"],
             &["-B", "0", "coap://h"],
             &["--payload-initial-szx", "7", "coap://h"],

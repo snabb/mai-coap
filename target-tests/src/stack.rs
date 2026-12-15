@@ -209,7 +209,7 @@ pub(super) fn protection_with_context<const N: usize>(
     }
     let mut crypto = SoftwareCrypto::new(TestRng(if initiator { 3 } else { 4 }));
     let identity = Identity::new(credential, key, &mut crypto).unwrap();
-    let mut secure = Edhoc::with_store(crypto, identity, TrustedPeers::<1>::new()).unwrap();
+    let mut secure = Edhoc::with_store(crypto, Some(identity), TrustedPeers::<1>::new()).unwrap();
     secure
         .trust(TrustedPeer::new(PeerId(1), other).unwrap())
         .unwrap();

@@ -1,5 +1,5 @@
 //! Bounded EDHOC over CoAP and combined-request endpoint integration.
-use super::{CredentialStore, Identity, Initiator, Responder, TrustedPeer, TrustedPeers};
+use super::{CredentialStore, Identity, Initiator, Method, Responder, TrustedPeer, TrustedPeers};
 use crate::{
     Error,
     codec::{Code, ContentFormat, MessageBuilder, MessageType, MessageView, OptionNumber},
@@ -21,7 +21,18 @@ use core::net::SocketAddr;
 enum State {
     Initiator(Initiator, TrustedPeer),
     Responder(Responder),
-    SequentialAcknowledgement,
+    // Holds a pin on an unconfirmed (method-4) epoch until the peer acknowledges
+    // message_3, so table pressure can't evict it mid-handshake.
+    SequentialAcknowledgement(Option<u64>),
+}
+impl State {
+    fn take(&mut self) -> Self {
+        match self {
+            Self::Initiator(state, peer) => Self::Initiator(state.take(), peer.take()),
+            Self::Responder(state) => Self::Responder(state.take()),
+            Self::SequentialAcknowledgement(epoch) => Self::SequentialAcknowledgement(*epoch),
+        }
+    }
 }
 struct Session {
     remote: SocketAddr,
@@ -31,6 +42,23 @@ struct Session {
     // Reconfiguring the timeout can change deadline order without changing age.
     started: Instant,
     deadline: Instant,
+}
+// Moves a session out, wiping its slot; see `remove_wiped`.
+fn take_session<const N: usize>(
+    sessions: &mut heapless::Vec<Session, N>,
+    index: usize,
+) -> Result<Session, Error> {
+    let session = sessions.get_mut(index).ok_or(Error::Edhoc)?;
+    let taken = Session {
+        remote: session.remote,
+        peer: session.peer,
+        combined: session.combined,
+        state: session.state.take(),
+        started: session.started,
+        deadline: session.deadline,
+    };
+    crate::oscore::remove_wiped(sessions, index);
+    Ok(taken)
 }
 /// EDHOC + OSCORE on one provider, with four concurrent handshakes by default.
 ///
@@ -47,7 +75,7 @@ pub struct Edhoc<
     const ID_CONTEXT_BYTES: usize = MAX_ID_CONTEXT_BYTES,
 > {
     oscore: Oscore<P, CONTEXTS, ID_CONTEXT_BYTES>,
-    identity: Identity,
+    identity: Option<Identity>,
     trusted: S,
     sessions: heapless::Vec<Session, HANDSHAKES>,
     path: &'static str,
@@ -63,8 +91,9 @@ impl<
     const ID_CONTEXT_BYTES: usize,
 > Edhoc<P, CONTEXTS, HANDSHAKES, TrustedPeers<16>, ID_CONTEXT_BYTES>
 {
-    /// Creates an endpoint with no trusted peers.
-    pub fn new(provider: P, identity: Identity) -> Result<Self, Error> {
+    /// Creates an endpoint with no trusted peers. Without an identity the endpoint
+    /// uses only PSK peers (method 4) and refuses method 3.
+    pub fn new(provider: P, identity: Option<Identity>) -> Result<Self, Error> {
         Self::with_store(provider, identity, TrustedPeers::new())
     }
 }
@@ -93,7 +122,8 @@ impl<
 > Edhoc<P, CONTEXTS, HANDSHAKES, S, ID_CONTEXT_BYTES>
 {
     /// Creates an endpoint using nonblocking application-owned credential lookup.
-    pub fn with_store(provider: P, identity: Identity, trusted: S) -> Result<Self, Error> {
+    /// Without an identity the endpoint uses only PSK peers (method 4).
+    pub fn with_store(provider: P, identity: Option<Identity>, trusted: S) -> Result<Self, Error> {
         if CONTEXTS == 0 || HANDSHAKES == 0 {
             return Err(Error::Capacity);
         }
@@ -175,6 +205,56 @@ impl<
         }
         Err(Error::Capacity)
     }
+    // Sends message_3 combined with the request when it fits, returning the request,
+    // otherwise alone, returning `Handshake`.
+    fn send_message_3<const DATAGRAM_BYTES: usize>(
+        &mut self,
+        target: Target,
+        original: MessageView<'_>,
+        message_3: &[u8],
+        remote_id: &[u8],
+        combined: bool,
+        output: &mut [u8],
+    ) -> Result<Prepared<Binding>, Error> {
+        if combined {
+            let mut protected = [0u8; DATAGRAM_BYTES];
+            let Prepared::Request { length, binding } =
+                self.oscore
+                    .outgoing::<DATAGRAM_BYTES>(target, original, &mut protected)?
+            else {
+                return Err(Error::Edhoc);
+            };
+            match MessageView::parse(&protected[..length])
+                .and_then(|protected| combine(protected, message_3, output))
+            {
+                Ok(length) => return Ok(Prepared::Request { length, binding }),
+                Err(error) => {
+                    if let Some(binding) = binding {
+                        self.oscore.release(binding);
+                    }
+                    // Falls back to sequential EDHOC under the same epoch.
+                    if error != Error::Capacity {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        let id = lakers::ConnId::from_slice(remote_id).ok_or(Error::Malformed)?;
+        let mut payload = heapless::Vec::<u8, DATAGRAM_BYTES>::new();
+        payload
+            .extend_from_slice(id.as_cbor())
+            .map_err(|_| Error::Capacity)?;
+        payload
+            .extend_from_slice(message_3)
+            .map_err(|_| Error::Capacity)?;
+        let length = self.control_packet::<DATAGRAM_BYTES>(
+            original,
+            &payload,
+            ContentFormat::CID_EDHOC,
+            output,
+        )?;
+        Ok(Prepared::Handshake { length })
+    }
     fn control_packet<const DATAGRAM_BYTES: usize>(
         &self,
         original: MessageView<'_>,
@@ -210,6 +290,10 @@ impl<
         let remote = target.remote;
         let peer = target.peer.ok_or(Error::ContextNotFound)?;
         let trusted = self.trusted.get(peer).ok_or(Error::ContextNotFound)?;
+        let method = trusted.method();
+        if method == Method::StaticDh && self.identity.is_none() {
+            return Err(Error::ContextNotFound);
+        }
         if self.sessions.is_full()
             || !self.oscore.has_capacity()
             || self
@@ -221,7 +305,7 @@ impl<
         }
         let id = self.connection(None)?;
         let (state, message) =
-            Initiator::start::<DATAGRAM_BYTES>(&mut self.oscore.provider, &id, &[2])?;
+            Initiator::start::<DATAGRAM_BYTES>(&mut self.oscore.provider, method, &id, &[2])?;
         let mut payload = heapless::Vec::<u8, DATAGRAM_BYTES>::new();
         payload.push(0xf5).map_err(|_| Error::Capacity)?;
         payload
@@ -283,7 +367,12 @@ impl<
             Self::error(response, true)?;
             return Ok(true);
         }
-        if method != 3 || ead.processed_critical_items().is_err() {
+        let supported = match method {
+            3 => self.identity.is_some(),
+            4 => cfg!(feature = "edhoc-psk"),
+            _ => false,
+        };
+        if !supported || ead.processed_critical_items().is_err() {
             Self::error(response, false)?;
             return Ok(true);
         }
@@ -321,7 +410,7 @@ impl<
         let id = self.connection(Some(other.as_slice()))?;
         match Responder::start::<DATAGRAM_BYTES>(
             &mut self.oscore.provider,
-            &self.identity,
+            self.identity.as_ref(),
             &id,
             &payload[1..],
             false,
@@ -332,7 +421,7 @@ impl<
                     .uint_option(OptionNumber::CONTENT_FORMAT, ContentFormat::EDHOC.0.into())?;
                 response.set_payload(message.as_slice())?;
                 if let Some(index) = oldest {
-                    self.sessions.swap_remove(index);
+                    crate::oscore::remove_wiped(&mut self.sessions, index);
                 }
                 self.sessions
                     .push(Session {
@@ -369,8 +458,7 @@ impl<
         if !self.oscore.has_capacity() || !self.oscore.id_available(id) {
             return Err(Error::Capacity);
         }
-        let entry = self.sessions.swap_remove(index);
-        let State::Responder(state) = entry.state else {
+        let State::Responder(state) = take_session(&mut self.sessions, index)?.state else {
             return Err(Error::Edhoc);
         };
         let (material, message_4) = if confirm {
@@ -585,75 +673,85 @@ impl<
                     && !matches!(s.state, State::Responder(_))
             })
             .ok_or(Error::Edhoc)?;
-        let entry = self.sessions.swap_remove(index);
+        let Session {
+            combined, state, ..
+        } = take_session(&mut self.sessions, index)?;
         if !response.code().is_success() {
+            if let State::SequentialAcknowledgement(Some(epoch)) = state {
+                self.oscore.unpin(epoch);
+            }
             return Err(Error::Edhoc);
         }
-        match entry.state {
-            State::SequentialAcknowledgement => self
-                .oscore
-                .outgoing::<DATAGRAM_BYTES>(target, original, output),
+        match state {
+            State::SequentialAcknowledgement(lease) => {
+                let prepared = self
+                    .oscore
+                    .outgoing::<DATAGRAM_BYTES>(target, original, output);
+                if let Some(epoch) = lease {
+                    self.oscore.unpin(epoch);
+                }
+                prepared
+            }
             State::Initiator(state, trusted) => {
                 let (message_3, material) = state.finish::<DATAGRAM_BYTES>(
                     &mut self.oscore.provider,
-                    &self.identity,
+                    self.identity.as_ref(),
                     &trusted,
                     response.payload(),
                     false,
                 )?;
                 let remote_id = material.sender.clone();
                 let context = material.into_bounded_context(&mut self.oscore.provider)?;
-                self.oscore.install_fresh(context)?;
-                if entry.combined {
-                    let mut protected = [0u8; DATAGRAM_BYTES];
-                    let Prepared::Request { length, binding } = self
-                        .oscore
-                        .outgoing::<DATAGRAM_BYTES>(target, original, &mut protected)?
-                    else {
-                        return Err(Error::Edhoc);
-                    };
-                    let protected = MessageView::parse(&protected[..length])?;
-                    match combine(protected, message_3.as_slice(), output) {
-                        Ok(length) => return Ok(Prepared::Request { length, binding }),
-                        Err(Error::Capacity) => {
-                            if let Some(binding) = binding {
-                                self.oscore.release(binding);
-                            }
-                        }
-                        Err(error) => {
-                            if let Some(binding) = binding {
-                                self.oscore.release(binding);
-                            }
-                            return Err(error);
-                        }
+                // Method 4 message_2 carries no MAC: the first verified response
+                // authenticates the responder. The handshake pins the epoch until
+                // message_3 is acknowledged; an unconfirmed epoch is removed at its
+                // last unpin.
+                #[cfg(feature = "edhoc-psk")]
+                let lease = if trusted.method() == super::Method::Psk {
+                    let epoch = self.oscore.install_unconfirmed(context)?;
+                    if let Err(error) = self.oscore.pin(epoch) {
+                        self.oscore.unpin(epoch);
+                        return Err(error);
                     }
-                }
-                let id = lakers::ConnId::from_slice(&remote_id).ok_or(Error::Malformed)?;
-                let mut payload = heapless::Vec::<u8, DATAGRAM_BYTES>::new();
-                payload
-                    .extend_from_slice(id.as_cbor())
-                    .map_err(|_| Error::Capacity)?;
-                payload
-                    .extend_from_slice(message_3.as_slice())
-                    .map_err(|_| Error::Capacity)?;
-                let length = self.control_packet::<DATAGRAM_BYTES>(
+                    Some(epoch)
+                } else {
+                    self.oscore.install_fresh(context)?;
+                    None
+                };
+                #[cfg(not(feature = "edhoc-psk"))]
+                let lease = {
+                    self.oscore.install_fresh(context)?;
+                    None
+                };
+                let mut sent = self.send_message_3::<DATAGRAM_BYTES>(
+                    target,
                     original,
-                    &payload,
-                    ContentFormat::CID_EDHOC,
+                    message_3.as_slice(),
+                    &remote_id,
+                    combined,
                     output,
-                )?;
-                self.sessions
-                    .push(Session {
+                );
+                // A sequential handshake's session takes over the lease; otherwise the
+                // request's binding (if any) holds the epoch and the lease is released.
+                if let Ok(Prepared::Handshake { .. }) = sent {
+                    let session = Session {
                         remote,
                         peer: Some(peer),
                         combined: false,
-                        state: State::SequentialAcknowledgement,
+                        state: State::SequentialAcknowledgement(lease),
                         started: now,
                         deadline: now
                             .after(self.timeout_ms.max(target.parameters.max_transmit_wait())),
-                    })
-                    .map_err(|_| Error::Capacity)?;
-                Ok(Prepared::Handshake { length })
+                    };
+                    if self.sessions.push(session).is_ok() {
+                        return sent;
+                    }
+                    sent = Err(Error::Capacity);
+                }
+                if let Some(epoch) = lease {
+                    self.oscore.unpin(epoch);
+                }
+                sent
             }
             State::Responder(_) => Err(Error::Edhoc),
         }
@@ -675,7 +773,12 @@ impl<
     }
     fn expire(&mut self, now: Instant) {
         self.now = now;
-        self.sessions.retain(|s| s.deadline > now);
+        for session in self.sessions.iter().filter(|s| s.deadline <= now) {
+            if let State::SequentialAcknowledgement(Some(epoch)) = session.state {
+                self.oscore.unpin(epoch);
+            }
+        }
+        crate::oscore::retain_wiped(&mut self.sessions, |s| s.deadline > now);
     }
     fn deadline(&self) -> Option<Instant> {
         self.sessions.iter().map(|s| s.deadline).min()
@@ -726,8 +829,11 @@ mod tests {
 
     fn responder<const HANDSHAKES: usize>() -> Edhoc<SoftwareCrypto<StdRng>, 2, HANDSHAKES> {
         let identity = identity(&hex(CRED_R), hex(SK_R).try_into().unwrap());
-        let mut endpoint =
-            Edhoc::new(SoftwareCrypto::new(StdRng::from_seed([8; 32])), identity).unwrap();
+        let mut endpoint = Edhoc::new(
+            SoftwareCrypto::new(StdRng::from_seed([8; 32])),
+            Some(identity),
+        )
+        .unwrap();
         endpoint
             .trust(TrustedPeer::new(PeerId(1), &hex(CRED_I)).unwrap())
             .unwrap();
@@ -810,7 +916,8 @@ mod tests {
                 let mut crypto = SoftwareCrypto::new(StdRng::from_seed([9; 32]));
                 let identity = identity(&hex(CRED_I), hex(SK_I).try_into().unwrap());
                 let peer = TrustedPeer::new(PeerId(2), &hex(CRED_R)).unwrap();
-                let (initiator, m1) = Initiator::start::<512>(&mut crypto, &[0x37], &[2]).unwrap();
+                let (initiator, m1) =
+                    Initiator::start::<512>(&mut crypto, Method::StaticDh, &[0x37], &[2]).unwrap();
                 let mut wire = [0; 512];
                 let mut b =
                     MessageBuilder::new(&mut wire, MessageType::Confirmable, Code::POST, 1, b"m1")
@@ -826,7 +933,13 @@ mod tests {
                 let response = MessageView::parse(response.as_slice()).unwrap();
                 assert_eq!(response.code(), Code::CHANGED);
                 let (m3, material) = initiator
-                    .finish::<512>(&mut crypto, &identity, &peer, response.payload(), false)
+                    .finish::<512>(
+                        &mut crypto,
+                        Some(&identity),
+                        &peer,
+                        response.payload(),
+                        false,
+                    )
                     .unwrap();
                 let id = material.sender.clone();
                 let mut context = material.into_context(&mut crypto).unwrap();
@@ -1215,7 +1328,8 @@ mod tests {
             for index in 0..2 {
                 let mut provider = SoftwareCrypto::new(StdRng::from_seed([index + 1; 32]));
                 let (initiator, message) =
-                    Initiator::start::<512>(&mut provider, &[0x37], &[2]).unwrap();
+                    Initiator::start::<512>(&mut provider, Method::StaticDh, &[0x37], &[2])
+                        .unwrap();
                 let mut bytes = [0; 512];
                 let mut b = MessageBuilder::new(
                     &mut bytes,
@@ -1245,7 +1359,13 @@ mod tests {
                 clients.into_iter().rev().enumerate()
             {
                 let (message_3, material) = initiator
-                    .finish::<512>(&mut provider, &identity, &peer, message_2.as_slice(), false)
+                    .finish::<512>(
+                        &mut provider,
+                        Some(&identity),
+                        &peer,
+                        message_2.as_slice(),
+                        false,
+                    )
                     .unwrap();
                 let responder_id = material.sender.clone();
                 let mut context = material.into_context(&mut provider).unwrap();
@@ -1437,7 +1557,7 @@ mod tests {
             }];
             let (responder, message_2) = Responder::start::<512>(
                 &mut remote_crypto,
-                &identity,
+                Some(&identity),
                 &id,
                 &message.payload()[1..],
                 false,
@@ -1489,16 +1609,108 @@ mod tests {
         assert_eq!(client.contexts(), 2);
         assert_eq!(
             client.trusted.get(PeerId(1)).unwrap().credential_bytes(),
-            hex(CRED_R)
+            Some(&hex(CRED_R)[..])
         );
+    }
+
+    // EDH-14: table pressure evicts a confirmed epoch rather than the unconfirmed one
+    // of a sequential handshake that awaits its acknowledgement.
+    #[cfg(feature = "edhoc-psk")]
+    #[test]
+    fn edh_14_pending_sequential_psk_epoch_survives_table_pressure() {
+        let psk = |id, local, remote| {
+            TrustedPeer::from_psk(PeerId(id), b"k", &[5; 32], local, remote).unwrap()
+        };
+        let mut client =
+            Edhoc::<_, 2, 2>::new(SoftwareCrypto::new(StdRng::from_seed([3; 32])), None).unwrap();
+        client.trust(psk(1, "c", "a")).unwrap();
+        client.trust(psk(2, "c", "b")).unwrap();
+        let mut original = [0; 64];
+        let n = MessageBuilder::new(&mut original, MessageType::Confirmable, Code::GET, 1, b"x")
+            .unwrap()
+            .finish(&[])
+            .unwrap();
+        let original = MessageView::parse(&original[..n]).unwrap();
+        let targets = [(1, "192.0.2.1:5683"), (2, "192.0.2.3:5683")].map(|(peer, remote)| Target {
+            peer: Some(PeerId(peer)),
+            combined_edhoc: false,
+            ..Target::new(remote.parse().unwrap())
+        });
+        let mut remote_crypto = SoftwareCrypto::new(StdRng::from_seed([4; 32]));
+        let mut replies = std::vec::Vec::new();
+        for (i, target) in targets.iter().enumerate() {
+            let mut output = [0; 512];
+            let Prepared::Handshake { length } = client
+                .outgoing::<512>(*target, original, &mut output)
+                .unwrap()
+            else {
+                panic!("expected message_1");
+            };
+            let message = MessageView::parse(&output[..length]).unwrap();
+            let (_, message_2) = Responder::start::<512>(
+                &mut remote_crypto,
+                None,
+                &[0x10 + i as u8],
+                &message.payload()[1..],
+                false,
+            )
+            .unwrap();
+            replies.push(message_2);
+        }
+        let reply = |payload: &[u8], wire: &mut [u8; 512]| {
+            MessageBuilder::new(wire, MessageType::Acknowledgement, Code::CHANGED, 1, b"x")
+                .unwrap()
+                .finish(payload)
+                .unwrap()
+        };
+        let respond = |client: &mut Edhoc<_, 2, 2>, target, payload: &[u8]| {
+            let mut wire = [0; 512];
+            let n = reply(payload, &mut wire);
+            client.handshake_response::<512>(
+                target,
+                MessageView::parse(&wire[..n]).unwrap(),
+                original,
+                Instant(1),
+                &mut [0; 512],
+            )
+        };
+        assert!(matches!(
+            respond(&mut client, targets[0], replies[0].as_slice()),
+            Ok(Prepared::Handshake { .. })
+        ));
+        let confirmed = crate::oscore::Context::derive(
+            &mut client.oscore.provider,
+            &[7; 16],
+            None,
+            &[0x30],
+            &[0x31],
+            None,
+            PeerId(9),
+        )
+        .unwrap();
+        client.oscore.install_fresh(confirmed).unwrap();
+        assert!(matches!(
+            respond(&mut client, targets[1], replies[1].as_slice()),
+            Ok(Prepared::Handshake { .. })
+        ));
+        assert!(!client.oscore.has_recipient(&[0x31], None));
+        assert!(matches!(
+            respond(&mut client, targets[0], &[]),
+            Ok(Prepared::Request { .. })
+        ));
+        // Expiry releases the other handshake's lease, removing its unconfirmed epoch.
+        client.expire(Instant(u64::MAX));
+        assert_eq!(client.contexts(), 1);
     }
 
     #[test]
     fn edh_10_message_3_survives_the_default_coap_retry_window() {
         let identity = identity(&hex(CRED_I), hex(SK_I).try_into().unwrap());
-        let mut client =
-            Edhoc::<_, 2, 2>::new(SoftwareCrypto::new(StdRng::from_seed([9; 32])), identity)
-                .unwrap();
+        let mut client = Edhoc::<_, 2, 2>::new(
+            SoftwareCrypto::new(StdRng::from_seed([9; 32])),
+            Some(identity),
+        )
+        .unwrap();
         client
             .trust(TrustedPeer::new(PeerId(2), &hex(CRED_R)).unwrap())
             .unwrap();

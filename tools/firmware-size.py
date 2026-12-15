@@ -19,6 +19,7 @@ PROFILES = {
     "observe": f"{COMMON},observe",
     "oscore": f"{COMMON},oscore",
     "edhoc": f"{COMMON},edhoc",
+    "edhoc-psk": f"{COMMON},edhoc-psk",
     "proxy": f"{COMMON},proxy",
     "discovery": f"{COMMON},discovery",
     "full-block1": f"{COMMON},edhoc,block1,observe,proxy,discovery,multicast",

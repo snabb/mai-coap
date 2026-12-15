@@ -1,4 +1,5 @@
 //! Host EDHOC/OSCORE server. Arguments: bind-address own.ccs private.raw peer.ccs.
+//! With `psk` in place of private.raw, both credentials are PSK credentials (method 4).
 mod support;
 #[cfg(feature = "xarxa-ipv4")]
 #[path = "support/xarxa.rs"]

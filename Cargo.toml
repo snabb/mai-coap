@@ -21,6 +21,8 @@ observe = []
 proxy = ["client", "server"]
 oscore = []
 edhoc = ["oscore", "dep:lakers", "dep:digest-legacy"]
+# EDHOC method 4 (draft-ietf-lake-edhoc-psk-11).
+edhoc-psk = ["edhoc"]
 multicast = []
 link-format = []
 discovery = ["server", "block", "link-format"]
@@ -76,6 +78,8 @@ futures-lite = "2.6.1"
 rand = "0.10.4"
 critical-section = { version = "1.2.0", features = ["std"] }
 embassy-time = { version = "0.5.1", features = ["std", "generic-queue-8"] }
+# Examples wipe key files read into a `Vec`.
+zeroize = { version = "1.9.2", features = ["alloc"] }
 
 # The Git network stack and released adapters must share one global time driver.
 [patch."https://github.com/embassy-rs/embassy"]

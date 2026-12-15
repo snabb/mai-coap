@@ -75,6 +75,21 @@ mai-coap --identity client.ccs --key client.cosekey --peer server.ccs coap://nod
   within a process.
 - Static OSCORE contexts aren't supported.
 
+### Pre-shared keys
+
+EDHOC method 4 authenticates with a shared key instead of P-256 key pairs:
+
+```sh
+mai-coap --generate-psk pair --kid 01
+mai-coap --psk pair.ccs --psk-peer pair.peer.ccs coap://node.example/lamp
+```
+
+`--generate-psk` writes a new 32-byte key into two credentials, `pair.ccs` for the client
+and `pair.peer.ccs` for the server, readable only by their owner. The server registers
+the same two files the other way round. Both contain the key: deliver them over a secure
+channel, and expect files that others can read to be refused. `--kid` sets the key
+identifier.
+
 ## Observing
 
 `-s SECONDS` observes for that long, and `--observe` until interrupted or until the server

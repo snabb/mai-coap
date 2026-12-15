@@ -15,6 +15,9 @@ struct Entry<const ID_CONTEXT_BYTES: usize> {
     generation: u64,
     pins: usize,
     last_used: u64,
+    // False until a message from the peer verifies under the context: an EDHOC-PSK
+    // initiator has not authenticated the responder when it derives the keys.
+    confirmed: bool,
 }
 /// Opaque context lease paired with the request's authenticated response binding.
 #[derive(Debug)]
@@ -80,6 +83,23 @@ impl<P, const CONTEXTS: usize, const ID_CONTEXT_BYTES: usize>
         &mut self,
         context: BoundedContext<ID_CONTEXT_BYTES>,
     ) -> Result<u64, Error> {
+        self.install(context, true)
+    }
+    /// Installs an epoch whose peer is authenticated only by the first response or
+    /// request verified under it (draft-ietf-lake-edhoc-psk §8). It is evicted before
+    /// confirmed epochs and removed when its last pin is released unconfirmed.
+    #[cfg(feature = "edhoc-psk")]
+    pub(crate) fn install_unconfirmed(
+        &mut self,
+        context: BoundedContext<ID_CONTEXT_BYTES>,
+    ) -> Result<u64, Error> {
+        self.install(context, false)
+    }
+    fn install(
+        &mut self,
+        context: BoundedContext<ID_CONTEXT_BYTES>,
+        confirmed: bool,
+    ) -> Result<u64, Error> {
         if CONTEXTS == 0 || self.next_generation == u64::MAX {
             return Err(Error::Capacity);
         }
@@ -95,10 +115,10 @@ impl<P, const CONTEXTS: usize, const ID_CONTEXT_BYTES: usize>
                 .iter()
                 .enumerate()
                 .filter(|(_, e)| e.pins == 0)
-                .min_by_key(|(_, e)| e.last_used)
+                .min_by_key(|(_, e)| (e.confirmed, e.last_used))
                 .map(|(i, _)| i)
                 .ok_or(Error::Capacity)?;
-            self.entries.swap_remove(index);
+            super::remove_wiped(&mut self.entries, index);
             self.evictions += 1;
         }
         let generation = self.next_generation;
@@ -110,6 +130,7 @@ impl<P, const CONTEXTS: usize, const ID_CONTEXT_BYTES: usize>
                 generation,
                 pins: 0,
                 last_used: self.activity,
+                confirmed,
             })
             .map_err(|_| Error::Capacity)?;
         Ok(generation)
@@ -157,14 +178,15 @@ impl<P, const CONTEXTS: usize, const ID_CONTEXT_BYTES: usize>
         {
             return Err(Error::Capacity);
         }
-        self.entries.retain(|entry| entry.context.peer != peer);
+        super::retain_wiped(&mut self.entries, |entry| entry.context.peer != peer);
         Ok(())
     }
     #[cfg(feature = "edhoc")]
     pub(crate) fn retire_unpinned(&mut self, peer: crate::security::PeerId) {
         // Rekeying may coexist with an observation or body using the old epoch.
-        self.entries
-            .retain(|entry| entry.context.peer != peer || entry.pins != 0);
+        super::retain_wiped(&mut self.entries, |entry| {
+            entry.context.peer != peer || entry.pins != 0
+        });
     }
     fn touch(&mut self, index: usize) {
         self.activity = self.activity.saturating_add(1);
@@ -186,10 +208,17 @@ impl<P, const CONTEXTS: usize, const ID_CONTEXT_BYTES: usize>
         e.pins = e.pins.checked_add(1).ok_or(Error::Capacity)?;
         Ok(())
     }
-    /// Releases a live Block1 or observation reference.
+    /// Releases a live Block1 or observation reference. The last release of an
+    /// unconfirmed epoch removes it, so a peer that never proved the keys can't keep
+    /// it selected for later requests.
     pub(crate) fn unpin(&mut self, generation: u64) {
-        if let Some(e) = self.entries.iter_mut().find(|e| e.generation == generation) {
-            e.pins = e.pins.saturating_sub(1);
+        let Some(index) = self.entries.iter().position(|e| e.generation == generation) else {
+            return;
+        };
+        let entry = &mut self.entries[index];
+        entry.pins = entry.pins.saturating_sub(1);
+        if entry.pins == 0 && !entry.confirmed {
+            super::remove_wiped(&mut self.entries, index);
         }
     }
 }
@@ -277,6 +306,7 @@ impl<P: CryptoProvider, const CONTEXTS: usize, const ID_CONTEXT_BYTES: usize> Pr
         let (n, request) = self.entries[index]
             .context
             .unprotect_request::<DATAGRAM_BYTES>(&mut self.provider, request, output)?;
+        self.entries[index].confirmed = true;
         self.entries[index].pins = self.entries[index]
             .pins
             .checked_add(1)
@@ -325,6 +355,7 @@ impl<P: CryptoProvider, const CONTEXTS: usize, const ID_CONTEXT_BYTES: usize> Pr
                 &mut binding.request,
                 output,
             )?;
+        self.entries[i].confirmed = true;
         self.touch(i);
         Ok(n)
     }
@@ -444,6 +475,94 @@ mod tests {
         assert_eq!(client.activity, 3);
         client.release(client_binding);
         server.release(server_binding);
+    }
+
+    // Draft-ietf-lake-edhoc-psk §8: an EDHOC-PSK initiator's keys authenticate the
+    // responder only once a response verifies under them.
+    #[cfg(feature = "edhoc-psk")]
+    #[test]
+    fn edh_14_unconfirmed_epochs_are_evicted_first_and_dropped_unless_verified() {
+        let remote = "192.0.2.1:5683".parse().unwrap();
+        let request = MessageView::parse(&[0x40, 1, 0, 0]).unwrap();
+        let context = |table: &mut Oscore<_, 2>, sender: u8, recipient: u8, peer: u32| {
+            Context::derive(
+                &mut table.provider,
+                &[7; 16],
+                None,
+                &[sender],
+                &[recipient],
+                None,
+                PeerId(peer),
+            )
+            .unwrap()
+        };
+        let mut table = Oscore::<_, 2>::new(SoftwareCrypto::new(rand::rng()));
+        let oldest = context(&mut table, 0x80, 1, 1);
+        table.install_epoch(oldest).unwrap();
+        let unconfirmed = context(&mut table, 0x80, 2, 2);
+        table.install_unconfirmed(unconfirmed).unwrap();
+        let newest = context(&mut table, 0x80, 3, 3);
+        table.install_epoch(newest).unwrap();
+        assert!(table.has_recipient(&[1], None) && !table.has_recipient(&[2], None));
+        // An exchange that ends without a verified response removes the epoch.
+        let unconfirmed = context(&mut table, 0x80, 4, 4);
+        table.install_unconfirmed(unconfirmed).unwrap();
+        let Prepared::Request {
+            binding: Some(binding),
+            ..
+        } = table
+            .outgoing::<128>(target(remote, 4), request, &mut [0; 128])
+            .unwrap()
+        else {
+            panic!("installed context must protect the request");
+        };
+        table.release(binding);
+        assert!(!table.has_recipient(&[4], None));
+        assert_eq!(table.len(), 1);
+        // A verified response confirms it.
+        let mut server = Oscore::<_, 2>::new(SoftwareCrypto::new(rand::rng()));
+        let server_context = context(&mut server, 5, 0x81, 1);
+        server.install_epoch(server_context).unwrap();
+        let client_context = context(&mut table, 0x81, 5, 5);
+        table.install_unconfirmed(client_context).unwrap();
+        let mut request_bytes = [0; 128];
+        let Prepared::Request {
+            length,
+            binding: Some(mut client_binding),
+        } = table
+            .outgoing::<128>(target(remote, 5), request, &mut request_bytes)
+            .unwrap()
+        else {
+            panic!("installed context must protect the request");
+        };
+        let metadata = crate::transport::Metadata {
+            remote,
+            local: "192.0.2.2".parse().unwrap(),
+            interface: None,
+            original_len: length,
+        };
+        let protected = MessageView::parse(&request_bytes[..length]).unwrap();
+        let (_, _, binding) = server
+            .incoming::<128>(protected, metadata, &mut [0; 128])
+            .unwrap();
+        let mut server_binding = binding.unwrap();
+        let mut response = [0; 128];
+        let length = server
+            .response::<128>(
+                MessageView::parse(&[0x60, 69, 0, 0]).unwrap(),
+                &mut server_binding,
+                &mut response,
+            )
+            .unwrap();
+        table
+            .received_response::<128>(
+                MessageView::parse(&response[..length]).unwrap(),
+                &mut client_binding,
+                &mut [0; 128],
+            )
+            .unwrap();
+        table.release(client_binding);
+        assert!(table.has_recipient(&[5], None));
     }
 
     #[test]

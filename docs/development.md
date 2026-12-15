@@ -65,12 +65,12 @@ Then add the checks for the affected area:
 | MSRV | `RUSTUP_TOOLCHAIN=1.97 python3 tools/checks.py --msrv` |
 | Target runtime behavior | `python3 tools/target-runtime.py` (or `--target <target>`) |
 | Parser or protocol state machine | `python3 tools/fuzz-smoke.py --seconds 30` |
-| Codec, block option, URI, OSCORE core arithmetic, writer sizes, messaging timers | `python3 tools/kani.py` (or `--harness <filter>`) |
+| Codec, block option, URI, OSCORE core arithmetic, writer sizes, messaging timers, credential keys, PSK credential heads | `python3 tools/kani.py` (or `--harness <filter>`) |
 | Wire behavior | Build the examples (below), then `uv run --with 'aiocoap[oscore]==0.4.17' tools/interop-aiocoap.py` |
 | Flash, static RAM, stack | [Resource checks](sizes.md#checking-a-change) |
 | Dependencies or lockfiles | `python3 tools/notices.py --check` |
 | Command-line client | `cargo clippy --locked --manifest-path cli/Cargo.toml --all-targets -- -D warnings`, `cargo test --locked --manifest-path cli/Cargo.toml` (needs `coap-server-notls`), then `cargo build --manifest-path cli/Cargo.toml` and `uv run --with 'aiocoap[oscore]==0.4.17' tools/interop-aiocoap.py --cli` |
-| Examples | `cargo build --locked --examples --features std,server,client,block,block1,observe,proxy,edhoc,software-crypto,multicast,discovery`, then `python3 tools/example-smoke.py` |
+| Examples | `cargo build --locked --examples --features std,server,client,block,block1,observe,proxy,edhoc,edhoc-psk,software-crypto,multicast,discovery`, then `python3 tools/example-smoke.py` |
 
 Use the feature matrix in `tools/checks.py`, not `--all-features`. Documentation-only
 changes need document checks, not a protocol validation campaign.
@@ -81,7 +81,7 @@ changes need document checks, not a protocol validation campaign.
 uv run --with 'aiocoap[oscore]==0.4.17' tools/interop-aiocoap.py --profile minimal-ccs
 
 # Xarxa adapters over the loopback test link. Build the example with the adapters first.
-cargo build --locked --example secured-server --features std,server,client,block,block1,observe,proxy,edhoc,software-crypto,multicast,discovery,xarxa-ipv4,xarxa/medium-ip,embassy-net-xarxa-ipv4,embassy-net-xarxa/medium-ip
+cargo build --locked --example secured-server --features std,server,client,block,block1,observe,proxy,edhoc,edhoc-psk,software-crypto,multicast,discovery,xarxa-ipv4,xarxa/medium-ip,embassy-net-xarxa-ipv4,embassy-net-xarxa/medium-ip
 uv run --with 'aiocoap[oscore]==0.4.17' tools/interop-aiocoap.py --xarxa native
 uv run --with 'aiocoap[oscore]==0.4.17' tools/interop-aiocoap.py --xarxa embassy
 ```

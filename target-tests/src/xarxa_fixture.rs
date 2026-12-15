@@ -309,7 +309,8 @@ fn secure(initiator: bool) -> Secure {
     }
     let mut crypto = SoftwareCrypto::new(TestRng(if initiator { 3 } else { 4 }));
     let identity = Identity::new(credential, key, &mut crypto).unwrap();
-    let mut protection = Edhoc::with_store(crypto, identity, TrustedPeers::<1>::new()).unwrap();
+    let mut protection =
+        Edhoc::with_store(crypto, Some(identity), TrustedPeers::<1>::new()).unwrap();
     protection
         .trust(TrustedPeer::new(PeerId(1), other).unwrap())
         .unwrap();

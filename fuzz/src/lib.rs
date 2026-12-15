@@ -268,13 +268,24 @@ pub fn edhoc(data: &[u8]) {
     ) else {
         return;
     };
-    let _ = mai_coap::edhoc::Responder::start::<1024>(&mut crypto(), &identity, &[1], data, false);
+    let _ = mai_coap::edhoc::Responder::start::<1024>(
+        &mut crypto(),
+        Some(&identity),
+        &[1],
+        data,
+        false,
+    );
     let mut provider = crypto();
-    let (_, message_1) =
-        mai_coap::edhoc::Initiator::start::<64>(&mut provider, &[2], &[2]).unwrap();
+    let (_, message_1) = mai_coap::edhoc::Initiator::start::<64>(
+        &mut provider,
+        mai_coap::edhoc::Method::StaticDh,
+        &[2],
+        &[2],
+    )
+    .unwrap();
     let (responder, _) = mai_coap::edhoc::Responder::start::<1024>(
         &mut provider,
-        &identity,
+        Some(&identity),
         &[1],
         message_1.as_slice(),
         false,
@@ -305,10 +316,185 @@ pub fn edhoc(data: &[u8]) {
         )
         .unwrap();
         let mut provider = crypto();
-        let (initiator, _) =
-            mai_coap::edhoc::Initiator::start::<64>(&mut provider, &[2], &[2]).unwrap();
-        let _ = initiator.finish::<1024>(&mut provider, &own, &peer, data, false);
+        let (initiator, _) = mai_coap::edhoc::Initiator::start::<64>(
+            &mut provider,
+            mai_coap::edhoc::Method::StaticDh,
+            &[2],
+            &[2],
+        )
+        .unwrap();
+        let _ = initiator.finish::<1024>(&mut provider, Some(&own), &peer, data, false);
     }
+    edhoc_psk(data);
+}
+// Method 4 (draft-ietf-lake-edhoc-psk-11). Fuzzed kid and key bytes reach the
+// authenticated side: ID_CRED_PSK compact encoding, CRED_I/CRED_R transcript
+// input and the responder's credential lookup. Fuzzed EAD_3 items and a by-value
+// ID_CRED_PSK reach the responder's plaintext checks.
+fn edhoc_psk(data: &[u8]) {
+    use mai_coap::{
+        crypto::CryptoProvider,
+        edhoc::{
+            CcsEncoding, CredentialId, CredentialStore, Initiator, Method, Responder, TrustedPeer,
+        },
+    };
+    use std::cell::Cell;
+    struct Counted<'a>(&'a [TrustedPeer], Cell<usize>);
+    impl CredentialStore for Counted<'_> {
+        fn get(&self, peer: PeerId) -> Option<TrustedPeer> {
+            CredentialStore::get(self.0, peer)
+        }
+        fn find(&self, id: CredentialId<'_>) -> Option<TrustedPeer> {
+            self.1.set(self.1.get() + 1);
+            CredentialStore::find(self.0, id)
+        }
+    }
+    if let Some((&split, rest)) = data.split_first()
+        && let Some((local, remote)) = rest.split_at_checked(usize::from(split))
+        && let Ok(peer) = TrustedPeer::psk(PeerId(1), local, remote)
+    {
+        assert_eq!(peer.method(), Method::Psk);
+        assert_eq!(peer.credential_bytes(), None);
+    }
+    let [kid_length, psk_length, rest @ ..] = data else {
+        return;
+    };
+    let Some((kid, rest)) = rest.split_at_checked(usize::from(kid_length % 17)) else {
+        return;
+    };
+    let Some((psk, flags)) = rest.split_at_checked(usize::from(psk_length % 40)) else {
+        return;
+    };
+    let pair = (
+        TrustedPeer::from_psk(PeerId(2), kid, psk, "initiator", "responder"),
+        TrustedPeer::from_psk(PeerId(3), kid, psk, "responder", "initiator"),
+    );
+    // Draft §9.5: at least 128 bits; 32 bytes is the documented upper bound. EDH-14:
+    // a PSK is retrieved by a nonempty kid.
+    let accepted = !kid.is_empty() && (16..=32).contains(&psk.len());
+    let (Ok(expected), Ok(trusted)) = pair else {
+        assert!(!accepted);
+        return;
+    };
+    assert!(accepted);
+    // A method-3 credential with the same kid must never answer a PSK handshake.
+    let mut provider = crypto();
+    let public = provider.p256_public_key(&[7; 32]).unwrap();
+    let decoy = TrustedPeer::from_public_key(
+        PeerId(9),
+        kid,
+        &public,
+        CcsEncoding::CompactX,
+        &mut provider,
+    )
+    .unwrap();
+    let peers = [decoy, trusted];
+    let store = Counted(&peers, Cell::new(0));
+    let by_value = flags.first().is_some_and(|b| b & 2 != 0);
+    // Up to four EAD items from (head, length) pairs: head bit 7 marks a critical
+    // item (negative label), length 255 an item without value.
+    let mut ead = Vec::new();
+    let (mut critical, mut items_fit) = (false, true);
+    for &[head, length] in flags
+        .get(1..)
+        .unwrap_or_default()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .take(4)
+    {
+        let start = ead.len();
+        critical |= head & 0x80 != 0;
+        ead.push(if head & 0x80 != 0 { 0x20 } else { 0 } | (head % 24));
+        if length != 255 {
+            let length = usize::from(length % 64);
+            if length < 24 {
+                ead.push(0x40 | length as u8);
+            } else {
+                ead.extend([0x58, length as u8]);
+            }
+            ead.resize(ead.len() + length, 0x5a);
+        }
+        // Lakers holds each encoded item in, and re-encodes EAD_3 for TH_4 into,
+        // 64-byte buffers.
+        items_fit &= ead.len() - start <= 64;
+    }
+    let fits = items_fit && ead.len() <= 64;
+    let mut initiator_crypto = SoftwareCrypto::new(rand::rngs::StdRng::from_seed([5; 32]));
+    let mut responder_crypto = SoftwareCrypto::new(rand::rngs::StdRng::from_seed([6; 32]));
+    let (initiator, message_1) =
+        Initiator::start::<64>(&mut initiator_crypto, Method::Psk, &[2], &[2]).unwrap();
+    let (responder, message_2) = Responder::start::<64>(
+        &mut responder_crypto,
+        None,
+        &[1],
+        message_1.as_slice(),
+        false,
+    )
+    .unwrap();
+    let initiated = initiator.finish_with_ead::<256>(
+        &mut initiator_crypto,
+        None,
+        &expected,
+        message_2.as_slice(),
+        by_value,
+        &ead,
+    );
+    let Ok((message_3, material_i)) = initiated else {
+        assert!(by_value || !fits);
+        return;
+    };
+    assert!(fits);
+    let responded = if flags.first().is_some_and(|b| b & 1 == 1) {
+        responder
+            .finish_with_message_4(&mut responder_crypto, &store, message_3.as_slice())
+            .map(|(material, _)| material)
+    } else {
+        responder.finish(&mut responder_crypto, &store, message_3.as_slice())
+    };
+    // Draft §3: ID_CRED_PSK is by reference only; a by-value one is rejected before
+    // any credential lookup. RFC 9528 §3.8: unprocessed critical EAD aborts.
+    if by_value {
+        assert!(responded.is_err());
+        assert_eq!(store.1.get(), 0);
+        return;
+    }
+    assert_eq!(responded.is_ok(), !critical);
+    let Ok(material_r) = responded else {
+        return;
+    };
+    let mut client = material_i.into_context(&mut initiator_crypto).unwrap();
+    let mut server = material_r.into_context(&mut responder_crypto).unwrap();
+    assert_eq!(client.peer(), PeerId(2));
+    assert_eq!(server.peer(), PeerId(3));
+    // Both sides derived the same keys: a protected request verifies.
+    let mut wire = [0; 64];
+    let n = MessageBuilder::new(
+        &mut wire,
+        mai_coap::codec::MessageType::Confirmable,
+        mai_coap::codec::Code::GET,
+        1,
+        b"t",
+    )
+    .unwrap()
+    .finish(&[])
+    .unwrap();
+    let mut protected = [0; 256];
+    let (length, _) = client
+        .protect_request::<256>(
+            &mut initiator_crypto,
+            MessageView::parse(&wire[..n]).unwrap(),
+            &mut protected,
+        )
+        .unwrap();
+    let mut plain = [0; 256];
+    server
+        .unprotect_request::<256>(
+            &mut responder_crypto,
+            MessageView::parse(&protected[..length]).unwrap(),
+            &mut plain,
+        )
+        .unwrap();
 }
 pub fn block1(data: &[u8]) {
     use mai_coap::{

@@ -16,7 +16,7 @@ path = "src/main.rs"
 [workspace]
 
 [dependencies]
-mai-coap = { path = "..", features = ["std", "client", "block", "block1", "observe", "edhoc", "software-crypto", "log"] }
+mai-coap = { path = "..", features = ["std", "client", "block", "block1", "observe", "edhoc", "edhoc-psk", "software-crypto", "log"] }
 async-io = "2.6.0"
 async-signal = "0.2.14"
 blocking = "1.7.0"

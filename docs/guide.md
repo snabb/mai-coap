@@ -348,7 +348,7 @@ use mai_coap::{crypto::SoftwareCrypto, edhoc::{Identity, TrustedPeer, endpoint::
 
 let mut crypto = SoftwareCrypto::new(rng_a);
 let identity = Identity::new(own_ccs_bytes, private_key, &mut crypto)?; // checks the key matches the CCS
-let mut protection = Edhoc::<_>::new(SoftwareCrypto::new(rng_b), identity)?;
+let mut protection = Edhoc::<_>::new(SoftwareCrypto::new(rng_b), Some(identity))?;
 protection.trust(TrustedPeer::new(PeerId(1), peer_ccs_bytes)?)?;
 let mut endpoint = DefaultEndpoint::new(&shared, protection)?;
 
@@ -373,6 +373,32 @@ let reply = handle.client(remote).peer(PeerId(1)).get("/hello").await?;
 - **RNG.** Pass a cryptographically secure RNG to `SoftwareCrypto`. For hardware crypto,
   implement `crypto::CryptoProvider`; see [crypto
   providers](integration.md#crypto-providers).
+
+### Pre-shared keys
+
+With the `edhoc-psk` feature, a peer can use EDHOC method 4 instead. Authentication and
+OSCORE key secrecy then rest on the shared key rather than on P-256; forward secrecy and
+identity protection still use the ephemeral P-256 exchange.
+
+```rust,ignore
+use mai_coap::edhoc::{TrustedPeer, psk_credential};
+
+// Both sides hold the same key and kid; the subjects keep CRED_I and CRED_R distinct.
+let peer = TrustedPeer::from_psk(PeerId(1), kid, &psk, "client", "server")?;
+let mut protection = Edhoc::<_>::new(SoftwareCrypto::new(rng), None)?; // no static key needed
+protection.trust(peer)?;
+```
+
+- **Per-peer method.** The trusted peer decides the method. One endpoint can hold CCS
+  and PSK peers, and a PSK peer never authenticates through method 3. Without an
+  identity, method-3 handshakes are refused.
+- **Credentials.** `TrustedPeer::psk(id, local, remote)` takes two byte-exact PSK CCSs
+  with the same key and kid; the other side registers them the other way round.
+  `psk_credential` encodes one for provisioning. Treat these bytes as secret.
+- **Responder authentication.** method 4's message_2 has no MAC, so the initiator learns
+  that the responder holds the key only when the first OSCORE response verifies. An
+  unverified context is replaced by the next handshake.
+- **Key length** is 16–32 bytes. Use a distinct random key for each pair of peers.
 
 ### Access policy
 

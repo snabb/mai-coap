@@ -224,6 +224,7 @@ From an independent review of the Kani harnesses and fuzz oracles against the RF
   and interoperability work. Application CoAP over a Thread IP network does not
   require implementing those roles. This would not make the crate a Matter stack.
 
-Additional cipher suites, EDHOC authentication methods, certificate support and
+Additional cipher suites (including draft-ietf-lake-pqsuites once its parameters are
+final), EDHOC authentication methods, PSK session resumption, certificate support and
 broader protocol extensions should follow a concrete integration need rather
 than precede the interoperability and embedded validation above.

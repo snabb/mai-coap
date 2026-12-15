@@ -90,6 +90,7 @@ EDHOC and protocol tables use stack storage, so section totals don't estimate pe
 | Base features | Small datagram and packet budget, shared with the Cortex-M0 QEMU image, plus the client and test-support layers |
 | `get-server`, `get-server-shared-counters` | `ServerEndpoint` and an immediate router: a GET, a duplicate reply and the async driver through a scripted transport. No real network adapter or executor |
 | `block`; `block1`, `full-block1` | Block2 without uploads; with uploads |
+| `edhoc`; `edhoc-psk` | Two-role method-3 handshake and OSCORE; adds a two-role method-4 handshake. Compiling in `edhoc-psk` without the method-4 fixture added 8.0 KB of flash on 2026-12-11, partly from Lakers functions no longer inlined |
 | Proxy, discovery, full | Their own bounded tables; full also includes multicast collection |
 
 Capacities are in [the fixture](../target-tests/src/main.rs), and they are not library
