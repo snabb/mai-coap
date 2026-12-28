@@ -151,7 +151,7 @@ mod client_regressions {
         assert!(endpoint.ids.available(Instant(lifetime + 2000)));
         endpoint.poll(Instant(3000)).unwrap();
         assert!(matches!(
-            poll_once(Box::pin(operation).as_mut()),
+            poll_once(core::pin::pin!(operation)),
             Some(Err(Error::LocalSendTimeout))
         ));
     }
@@ -163,7 +163,7 @@ mod client_regressions {
         let shared = Shared::<128, 1>::new();
         let mut endpoint = TestEndpoint::<1, 1, 4>::new(&shared, Unsecured(rand::rng())).unwrap();
         let remote = "192.0.2.1:5683".parse::<SocketAddr>().unwrap();
-        let mut operation = Box::pin(
+        let mut operation = core::pin::pin!(
             shared
                 .handle()
                 .client(remote)
